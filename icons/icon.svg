@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#4e2e1b"/>
+      <stop offset="100%" stop-color="#1f1008"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#f7df94"/>
+      <stop offset="100%" stop-color="#c9942a"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="96" fill="url(#bg)"/>
+  <rect x="24" y="24" width="464" height="464" rx="76" fill="none" stroke="url(#gold)" stroke-width="10"/>
+  <!-- Mini cribbage peg track -->
+  <rect x="64" y="88" width="384" height="84" rx="26" fill="#133d28" stroke="#d4a438" stroke-width="4"/>
+  <circle cx="116" cy="116" r="9" fill="#0c0703"/>
+  <circle cx="164" cy="116" r="9" fill="#0c0703"/>
+  <circle cx="212" cy="116" r="9" fill="#0c0703"/>
+  <circle cx="260" cy="116" r="13" fill="#f2cf72" stroke="#23140b" stroke-width="3"/>
+  <circle cx="308" cy="116" r="9" fill="#0c0703"/>
+  <circle cx="356" cy="116" r="9" fill="#0c0703"/>
+  <circle cx="404" cy="116" r="9" fill="#0c0703"/>
+  <circle cx="116" cy="146" r="9" fill="#0c0703"/>
+  <circle cx="164" cy="146" r="9" fill="#0c0703"/>
+  <circle cx="212" cy="146" r="13" fill="#d94440" stroke="#23140b" stroke-width="3"/>
+  <circle cx="260" cy="146" r="9" fill="#0c0703"/>
+  <circle cx="308" cy="146" r="9" fill="#0c0703"/>
+  <circle cx="356" cy="146" r="9" fill="#0c0703"/>
+  <circle cx="404" cy="146" r="9" fill="#0c0703"/>
+  <!-- Fanned cards: 5 & Jack of Hearts -->
+  <g transform="translate(132 208) rotate(-10)">
+    <rect width="144" height="204" rx="18" fill="#fffdf7" stroke="#d8ccb3" stroke-width="4"/>
+    <text x="20" y="54" font-family="system-ui, sans-serif" font-size="44" font-weight="900" fill="#141418">5</text>
+    <text x="72" y="138" text-anchor="middle" font-size="76" fill="#141418">♠</text>
+  </g>
+  <g transform="translate(232 204) rotate(10)">
+    <rect width="144" height="204" rx="18" fill="#fffdf7" stroke="#d4a438" stroke-width="5"/>
+    <text x="20" y="54" font-family="system-ui, sans-serif" font-size="44" font-weight="900" fill="#c81e1e">J</text>
+    <text x="72" y="138" text-anchor="middle" font-size="76" fill="#c81e1e">♥</text>
+  </g>
+</svg>
