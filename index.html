@@ -1,0 +1,503 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#23140b">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="description" content="Classic Cribbage for the family table — Solo vs AI, Pass & Play, Partners, and Online play.">
+  <title>Cribbage — Family Table</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg">
+  <link rel="apple-touch-icon" href="./icons/icon-192.png">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- ================================================================ -->
+    <!-- HOME SCREEN                                                      -->
+    <!-- ================================================================ -->
+    <section id="screen-home" class="screen screen-home">
+      <div class="home-card">
+        <header class="home-hero">
+          <div class="brand-emblem" aria-hidden="true">
+            <span class="emblem-suit red">♥</span>
+            <span class="emblem-suit dark">♠</span>
+            <span class="emblem-title">121</span>
+            <span class="emblem-suit dark">♣</span>
+            <span class="emblem-suit red">♦</span>
+          </div>
+          <h1 class="app-title">Cribbage</h1>
+          <p class="app-subtitle">Pull up a chair. Fifteen two, fifteen four, and the rest don't score.</p>
+        </header>
+
+        <div id="home-resume-banner" class="resume-banner hidden">
+          <div class="resume-info">
+            <strong id="resume-title">Saved game in progress</strong>
+            <span id="resume-detail"></span>
+          </div>
+          <div class="resume-actions">
+            <button id="btn-resume-game" class="btn btn-gold">Resume</button>
+            <button id="btn-discard-save" class="btn btn-ghost btn-sm">Clear</button>
+          </div>
+        </div>
+
+        <div class="mode-grid">
+          <button class="mode-tile" data-open-setup="solo">
+            <span class="mode-icon" aria-hidden="true">♠</span>
+            <span class="mode-name">Solo vs Computer</span>
+            <span class="mode-desc">2 players · Casual, Club, or Expert AI</span>
+          </button>
+          <button class="mode-tile" data-open-setup="pass">
+            <span class="mode-icon" aria-hidden="true">♥</span>
+            <span class="mode-name">Pass &amp; Play</span>
+            <span class="mode-desc">2, 3, or 4 on one device · Private hand-offs · Offline</span>
+          </button>
+          <button class="mode-tile" data-open-setup="partners">
+            <span class="mode-icon" aria-hidden="true">♦</span>
+            <span class="mode-name">Partners (4P)</span>
+            <span class="mode-desc">2 teams of 2 · Shared track · Pass &amp; Play or Online</span>
+          </button>
+          <button class="mode-tile" data-open-setup="online">
+            <span class="mode-icon" aria-hidden="true">♣</span>
+            <span class="mode-name">Online by Code</span>
+            <span class="mode-desc">2–4 devices · 4-letter room code · No accounts</span>
+          </button>
+        </div>
+
+        <div id="home-match-tally" class="match-tally hidden">
+          <span class="tally-label">Session Match Tally</span>
+          <div id="home-tally-chips" class="tally-chips"></div>
+          <button id="btn-reset-tally" class="btn btn-ghost btn-sm">Reset</button>
+        </div>
+
+        <footer class="home-footer">
+          <button id="btn-open-help" class="btn btn-secondary">How to Play &amp; Scoring</button>
+          <button id="btn-open-settings-home" class="btn btn-secondary">Options</button>
+        </footer>
+      </div>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- SETUP SCREEN                                                     -->
+    <!-- ================================================================ -->
+    <section id="screen-setup" class="screen screen-setup hidden">
+      <div class="panel-card setup-card">
+        <div class="panel-header">
+          <button id="btn-setup-back" class="btn btn-ghost btn-sm">← Back</button>
+          <h2 id="setup-title">Game Setup</h2>
+          <span></span>
+        </div>
+
+        <div id="setup-online-notice" class="alert-banner hidden"></div>
+
+        <!-- Online Host / Join toggle -->
+        <div id="setup-online-tabs" class="segmented hidden" role="tablist">
+          <button type="button" class="seg-btn active" data-online-tab="host">Host a Room</button>
+          <button type="button" class="seg-btn" data-online-tab="join">Join by Code</button>
+        </div>
+
+        <!-- Join form (Online Join tab only) -->
+        <div id="setup-join-form" class="setup-section hidden">
+          <label class="field-label" for="join-code-input">4-Letter Room Code</label>
+          <input id="join-code-input" class="text-input code-input" type="text" maxlength="4" placeholder="e.g. K7M4" autocomplete="off" autocapitalize="characters">
+          <label class="field-label" for="join-name-input">Your Name</label>
+          <input id="join-name-input" class="text-input" type="text" maxlength="20" placeholder="Jade">
+          <button id="btn-join-room" class="btn btn-gold btn-lg full-width">Join Room</button>
+        </div>
+
+        <!-- Standard / Host setup form -->
+        <div id="setup-host-form">
+          <!-- Transport choice for Partners mode -->
+          <div id="setup-partners-transport" class="setup-section hidden">
+            <label class="field-label">How are you playing?</label>
+            <div class="segmented">
+              <button type="button" class="seg-btn active" data-partners-via="pass">Pass &amp; Play (1 device)</button>
+              <button type="button" class="seg-btn" data-partners-via="online">Online (Room code)</button>
+            </div>
+          </div>
+
+          <!-- Player Count (Pass & Play / Online) -->
+          <div id="setup-player-count" class="setup-section hidden">
+            <label class="field-label">Players</label>
+            <div class="segmented" id="player-count-seg">
+              <button type="button" class="seg-btn active" data-pcount="2">2 Players</button>
+              <button type="button" class="seg-btn" data-pcount="3">3 Players</button>
+              <button type="button" class="seg-btn" data-pcount="4">4 Players</button>
+            </div>
+            <label id="setup-partners-check-row" class="toggle-row hidden">
+              <input type="checkbox" id="chk-partners-mode">
+              <span>Play as Partners (2 teams of 2, opposite seats share a track)</span>
+            </label>
+          </div>
+
+          <!-- AI Difficulty (Solo) -->
+          <div id="setup-ai-diff" class="setup-section hidden">
+            <label class="field-label">Computer Difficulty</label>
+            <div class="segmented" id="ai-diff-seg">
+              <button type="button" class="seg-btn" data-aidiff="casual">Casual</button>
+              <button type="button" class="seg-btn active" data-aidiff="club">Club</button>
+              <button type="button" class="seg-btn" data-aidiff="expert">Expert</button>
+            </div>
+          </div>
+
+          <!-- Quick Rules Summary & Overrides -->
+          <div class="setup-section setup-rules-row">
+            <div class="mini-field">
+              <label class="field-label" for="setup-scoring-style">Scoring</label>
+              <select id="setup-scoring-style" class="select-input">
+                <option value="auto">Auto-score</option>
+                <option value="muggins">Muggins</option>
+              </select>
+            </div>
+            <div class="mini-field">
+              <label class="field-label" for="setup-target-score">Game Length</label>
+              <select id="setup-target-score" class="select-input">
+                <option value="121">121 (Standard)</option>
+                <option value="61">61 (Short)</option>
+              </select>
+            </div>
+          </div>
+
+          <!-- Player Names & Peg Colours -->
+          <div id="setup-players-list" class="setup-section"></div>
+
+          <button id="btn-start-game" class="btn btn-gold btn-lg full-width">Deal Cards</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- ONLINE LOBBY SCREEN                                              -->
+    <!-- ================================================================ -->
+    <section id="screen-lobby" class="screen screen-lobby hidden">
+      <div class="panel-card lobby-card">
+        <div class="panel-header">
+          <button id="btn-lobby-leave" class="btn btn-ghost btn-sm">← Leave</button>
+          <h2>Online Room</h2>
+          <span></span>
+        </div>
+
+        <div class="room-code-box">
+          <span class="room-code-label">ROOM CODE</span>
+          <div id="lobby-room-code" class="room-code-value">----</div>
+          <div class="room-share-actions">
+            <button id="btn-copy-code" class="btn btn-secondary btn-sm">Copy Code</button>
+            <button id="btn-copy-link" class="btn btn-secondary btn-sm">Copy Invite Link</button>
+          </div>
+          <p id="lobby-status-text" class="lobby-status">Waiting for players to join…</p>
+        </div>
+
+        <div id="lobby-seats" class="lobby-seats"></div>
+
+        <div id="lobby-host-controls" class="lobby-controls hidden">
+          <button id="btn-lobby-start" class="btn btn-gold btn-lg full-width" disabled>Start Game</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- MAIN GAME TABLE                                                  -->
+    <!-- ================================================================ -->
+    <section id="screen-game" class="screen screen-game hidden">
+      <!-- Top Bar -->
+      <header class="game-topbar">
+        <div class="topbar-left">
+          <button id="btn-game-home" class="btn btn-ghost btn-sm" title="Return Home">Home</button>
+          <span id="game-mode-badge" class="mode-badge">Solo</span>
+          <span id="game-room-badge" class="room-badge hidden"></span>
+        </div>
+        <div id="game-score-pills" class="score-pills"></div>
+        <div class="topbar-right">
+          <button id="btn-game-history" class="btn btn-ghost btn-sm" title="Hand History">Log</button>
+          <button id="btn-game-settings" class="btn btn-ghost btn-sm" title="Options">Options</button>
+        </div>
+      </header>
+
+      <!-- Real Dark Walnut Board -->
+      <section class="board-stage" aria-label="Cribbage Board">
+        <div id="board-container" class="board-container"></div>
+        <!-- Strutting Skunk Overlay -->
+        <div id="skunk-stage" class="skunk-stage hidden" aria-hidden="true">
+          <div class="skunk-walker">
+            <svg viewBox="0 0 110 64" width="96" height="56">
+              <path d="M18 44 Q4 20 20 12 Q36 6 38 26 Q38 38 30 44 Z" fill="#18181b" stroke="#fff" stroke-width="3"/>
+              <path d="M17 16 Q28 12 31 28" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round"/>
+              <ellipse cx="56" cy="40" rx="26" ry="15" fill="#18181b"/>
+              <path d="M36 30 Q56 22 76 31" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round"/>
+              <circle cx="85" cy="34" r="11" fill="#18181b"/>
+              <path d="M80 26 L90 31" stroke="#fff" stroke-width="3" stroke-linecap="round"/>
+              <circle cx="89" cy="33" r="2" fill="#fff"/>
+              <circle cx="96" cy="36" r="2.5" fill="#f43f5e"/>
+              <rect x="40" y="50" width="5" height="11" rx="2" fill="#18181b"/>
+              <rect x="52" y="51" width="5" height="10" rx="2" fill="#18181b"/>
+              <rect x="65" y="50" width="5" height="11" rx="2" fill="#18181b"/>
+            </svg>
+          </div>
+        </div>
+      </section>
+
+      <!-- Middle Table Felt Area -->
+      <main class="table-felt">
+        <!-- Opponent strip (compact cards count + dealer badge + online AI stand-in button) -->
+        <div id="opponents-bar" class="opponents-bar"></div>
+
+        <!-- Center Arena: Crib & Starter at dealer side + Pegging Pile & Running Count -->
+        <div class="table-center">
+          <!-- Left/Side: Starter & Crib -->
+          <div class="crib-starter-zone">
+            <div class="pile-block">
+              <span class="pile-label">Starter</span>
+              <div id="starter-slot" class="card-slot"></div>
+            </div>
+            <div class="pile-block">
+              <span id="crib-owner-label" class="pile-label">Crib</span>
+              <div id="crib-slot" class="crib-stack"></div>
+            </div>
+          </div>
+
+          <!-- Main Center: Pegging Pile OR Show Breakdown -->
+          <div class="play-arena">
+            <!-- Pegging view -->
+            <div id="pegging-view" class="pegging-view">
+              <div class="count-dial">
+                <span class="count-label">COUNT</span>
+                <span id="peg-count-value" class="count-number">0</span>
+                <span class="count-max">/ 31</span>
+              </div>
+              <div id="pegging-pile" class="pegging-pile" aria-label="Pegging cards played"></div>
+              <div id="turn-prompt" class="turn-prompt">Dealing…</div>
+            </div>
+
+            <!-- Show / Hand Counting view -->
+            <div id="show-view" class="show-view hidden">
+              <div class="show-header">
+                <span id="show-owner-badge" class="show-owner-badge">Hand</span>
+                <span id="show-order-badge" class="show-order-badge"></span>
+              </div>
+              <div id="show-cards-row" class="show-cards-row"></div>
+
+              <!-- Auto-score Breakdown Card -->
+              <div id="show-auto-panel" class="breakdown-card hidden">
+                <div class="breakdown-top">
+                  <span id="show-total-badge" class="total-badge">0 pts</span>
+                  <p id="show-chant" class="chant-text"></p>
+                </div>
+                <ul id="show-items-list" class="breakdown-list"></ul>
+                <button id="btn-show-next" class="btn btn-gold btn-lg">Continue</button>
+              </div>
+
+              <!-- Muggins Claim & Steal Panel -->
+              <div id="show-muggins-panel" class="muggins-card hidden">
+                <!-- Claim sub-panel -->
+                <div id="muggins-claim-box" class="hidden">
+                  <div class="muggins-timer-wrap">
+                    <div id="muggins-timer-bar" class="muggins-timer-bar"></div>
+                  </div>
+                  <p id="muggins-claim-prompt" class="muggins-prompt">Count your hand and claim your points:</p>
+                  <div class="claim-stepper">
+                    <button id="btn-claim-minus" type="button" class="btn btn-secondary stepper-btn" aria-label="Decrease">−</button>
+                    <input id="input-claim-value" class="claim-input" type="number" min="0" max="29" value="0" aria-label="Claimed points">
+                    <button id="btn-claim-plus" type="button" class="btn btn-secondary stepper-btn" aria-label="Increase">+</button>
+                  </div>
+                  <div class="claim-quick-row" id="claim-quick-row"></div>
+                  <button id="btn-submit-claim" class="btn btn-gold btn-lg full-width">Claim Points</button>
+                </div>
+
+                <!-- Muggins Steal Window sub-panel -->
+                <div id="muggins-steal-box" class="hidden">
+                  <div class="muggins-timer-wrap">
+                    <div id="muggins-steal-timer-bar" class="muggins-timer-bar steal-bar"></div>
+                  </div>
+                  <p id="muggins-steal-prompt" class="muggins-prompt"></p>
+                  <div id="muggins-steal-buttons" class="muggins-steal-buttons"></div>
+                  <button id="btn-muggins-pass" class="btn btn-secondary">Let It Stand</button>
+                </div>
+
+                <!-- Muggins Resolved sub-panel -->
+                <div id="muggins-resolved-box" class="hidden">
+                  <div id="muggins-resolved-verdict" class="muggins-verdict"></div>
+                  <p id="muggins-resolved-chant" class="chant-text"></p>
+                  <ul id="muggins-resolved-list" class="breakdown-list"></ul>
+                  <button id="btn-muggins-next" class="btn btn-gold btn-lg">Continue</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Last Hand History Ticker -->
+        <div id="history-ticker" class="history-ticker" aria-live="polite">Ready to deal.</div>
+      </main>
+
+      <!-- Bottom: Active Player's Hand & Primary Action Bar -->
+      <section id="hand-dock" class="hand-dock" aria-label="Your Hand">
+        <div class="hand-dock-header">
+          <div class="hand-player-info">
+            <span id="active-player-dot" class="peg-dot"></span>
+            <strong id="active-player-name">You</strong>
+            <span id="active-dealer-tag" class="dealer-chip hidden">DEALER</span>
+          </div>
+          <div id="hand-action-bar" class="hand-action-bar">
+            <button id="btn-discard-confirm" class="btn btn-gold hidden" disabled>Send to Crib</button>
+            <button id="btn-declare-go" class="btn btn-crimson hidden">Say "Go"</button>
+          </div>
+        </div>
+        <div id="player-hand" class="player-hand" role="group" aria-label="Player cards"></div>
+      </section>
+
+      <!-- Pass-and-Play Privacy Curtain -->
+      <div id="privacy-curtain" class="privacy-curtain hidden" role="dialog" aria-modal="true" aria-labelledby="privacy-next-name">
+        <div class="privacy-card">
+          <span class="privacy-eyebrow">PASS THE DEVICE TO</span>
+          <h2 id="privacy-next-name" class="privacy-player-name">Player 1</h2>
+          <p id="privacy-reason" class="privacy-reason">Your turn to discard to the crib.</p>
+          <button id="btn-reveal-hand" class="btn btn-gold btn-xl">Tap to Reveal My Cards</button>
+        </div>
+      </div>
+
+      <!-- Animated Pub Call-out Banner -->
+      <div id="callout-layer" class="callout-layer" aria-live="assertive"></div>
+
+      <!-- Confetti Canvas -->
+      <canvas id="confetti-canvas" class="confetti-canvas hidden"></canvas>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- MODALS: SETTINGS, HELP, HISTORY, GAME OVER                       -->
+    <!-- ================================================================ -->
+    <div id="modal-backdrop" class="modal-backdrop hidden">
+      <!-- Settings Modal -->
+      <div id="modal-settings" class="modal-box hidden" role="dialog" aria-modal="true" aria-label="Options">
+        <div class="panel-header">
+          <h2>Options</h2>
+          <button class="btn btn-ghost btn-sm" data-close-modal>Close</button>
+        </div>
+        <div class="settings-list">
+          <div class="setting-row">
+            <div>
+              <strong>Scoring Style</strong>
+              <p class="setting-hint">Auto-score explains every hand; Muggins lets opponents steal missed points.</p>
+            </div>
+            <select id="opt-scoring-style" class="select-input">
+              <option value="auto">Auto-score</option>
+              <option value="muggins">Muggins</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <div>
+              <strong>Game Length</strong>
+              <p class="setting-hint">Standard 121 holes or quick 61-hole game.</p>
+            </div>
+            <select id="opt-target-score" class="select-input">
+              <option value="121">121 (Standard)</option>
+              <option value="61">61 (Short)</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <div>
+              <strong>Double Skunk</strong>
+              <p class="setting-hint">Count a double skunk if the loser finishes at or below 60 (30 in short game).</p>
+            </div>
+            <input type="checkbox" id="opt-double-skunk" class="big-check">
+          </div>
+          <div class="setting-row">
+            <div>
+              <strong>Table Talk &amp; Call-outs</strong>
+              <p class="setting-hint">Pub banter &amp; animated banners. Reduced shows scoring calls only.</p>
+            </div>
+            <select id="opt-callouts" class="select-input">
+              <option value="on">On (Full banter)</option>
+              <option value="reduced">Reduced (Scoring only)</option>
+              <option value="off">Off</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <div>
+              <strong>Sound Effects</strong>
+              <p class="setting-hint">Subtle card flicks and wooden peg clacks.</p>
+            </div>
+            <input type="checkbox" id="opt-sound" class="big-check">
+          </div>
+        </div>
+      </div>
+
+      <!-- Help Modal -->
+      <div id="modal-help" class="modal-box modal-wide hidden" role="dialog" aria-modal="true" aria-label="How to Play">
+        <div class="panel-header">
+          <h2>How to Play &amp; Scoring</h2>
+          <button class="btn btn-ghost btn-sm" data-close-modal>Close</button>
+        </div>
+        <div class="help-content">
+          <h3>The Aim</h3>
+          <p>Be the first player (or partnership) to peg <strong>121 points</strong> (or 61 in a short game). Finish with your opponent at or below 90 to <strong>skunk</strong> them — or 60 for a <strong>double skunk</strong>!</p>
+
+          <h3>Flow of a Hand</h3>
+          <ol>
+            <li><strong>Deal &amp; Crib:</strong> In 2-player, each player gets 6 cards and discards 2 to the dealer's crib. In 3-player, each gets 5 plus 1 card straight to the crib, discarding 1 each. In 4-player (individual or partners), each gets 5 and discards 1.</li>
+            <li><strong>The Cut:</strong> A starter card is cut from the deck. If it's a Jack, the dealer pegs <strong>2 for His Heels</strong> immediately.</li>
+            <li><strong>Pegging (The Play):</strong> Starting left of the dealer, players take turns laying cards to a running total up to <strong>31</strong>. If you cannot play without going over 31, say <strong>"Go"</strong>. After 31 or all players saying Go, the count resets to 0 and the player after the last scorer leads.</li>
+            <li><strong>The Show (Counting):</strong> Hands are counted clockwise starting left of the dealer, with the <strong>dealer's hand and crib counted last</strong> — vital in close finishes!</li>
+          </ol>
+
+          <h3>Scoring at a Glance</h3>
+          <table class="scoring-table">
+            <thead>
+              <tr><th>Combination</th><th>Pegging</th><th>Hand / Crib</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><strong>Fifteen</strong> (cards summing to 15; J/Q/K = 10, A = 1)</td><td>2</td><td>2 each combo</td></tr>
+              <tr><td><strong>Pair</strong> (two of a rank)</td><td>2</td><td>2</td></tr>
+              <tr><td><strong>Pair Royal</strong> (three of a rank)</td><td>6</td><td>6</td></tr>
+              <tr><td><strong>Double Pair Royal</strong> (four of a rank)</td><td>12</td><td>12</td></tr>
+              <tr><td><strong>Run</strong> (3+ consecutive ranks, any order in pegging)</td><td>1 per card</td><td>1 per card</td></tr>
+              <tr><td><strong>Double / Triple / Double-Double Run</strong></td><td>—</td><td>8 / 15 / 16 (incl. pairs)</td></tr>
+              <tr><td><strong>Flush</strong> (4 same suit in hand; crib requires all 5)</td><td>—</td><td>4 (or 5 w/ starter)</td></tr>
+              <tr><td><strong>His Nobs</strong> (Jack in hand/crib matching starter suit)</td><td>—</td><td>1</td></tr>
+              <tr><td><strong>His Heels</strong> (Jack turned as starter)</td><td>2 (dealer)</td><td>—</td></tr>
+              <tr><td><strong>31</strong> / <strong>Go</strong> / <strong>Last Card</strong></td><td>2 / 1 / 1</td><td>—</td></tr>
+            </tbody>
+          </table>
+
+          <h3>Muggins (Optional)</h3>
+          <p>Turn on Muggins in Options to count your own hands! If you claim fewer points than your hand is worth, an opponent can tap <strong>MUGGINS!</strong> during the claim window to steal the difference.</p>
+        </div>
+      </div>
+
+      <!-- Hand History Modal -->
+      <div id="modal-history" class="modal-box hidden" role="dialog" aria-modal="true" aria-label="Hand History">
+        <div class="panel-header">
+          <h2>Hand History</h2>
+          <button class="btn btn-ghost btn-sm" data-close-modal>Close</button>
+        </div>
+        <ul id="history-full-list" class="history-full-list"></ul>
+      </div>
+
+      <!-- Game Over Summary Modal -->
+      <div id="modal-gameover" class="modal-box hidden" role="dialog" aria-modal="true" aria-label="Game Over">
+        <div class="gameover-header">
+          <span id="go-badge" class="go-badge">PEGGED OUT!</span>
+          <h2 id="go-winner-title">Winner</h2>
+          <p id="go-skunk-line" class="go-skunk-line hidden"></p>
+        </div>
+        <div id="go-scores" class="go-scores"></div>
+        <div id="go-highlights" class="go-highlights"></div>
+        <div id="go-tally" class="go-tally"></div>
+        <div class="gameover-actions">
+          <button id="btn-rematch" class="btn btn-gold btn-lg">Play Again</button>
+          <button id="btn-go-home" class="btn btn-secondary btn-lg">Home</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="./engine.js"></script>
+  <script src="./ai.js"></script>
+  <script src="./banter.js"></script>
+  <script src="./sound.js"></script>
+  <script src="./board.js"></script>
+  <script src="./net.js"></script>
+  <script src="./ui.js"></script>
+</body>
+</html>

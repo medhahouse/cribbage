@@ -1,0 +1,1753 @@
+// Cribbage UI & Application Controller
+// Connects Engine, AI, Banter, Sound, Board, and PeerJS Online Transport.
+
+(function () {
+  'use strict';
+
+  const E = window.CribbageEngine;
+  const AI = window.CribbageAI;
+  const Banter = window.CribbageBanter;
+  const Sound = window.CribbageSound;
+  const Board = window.CribbageBoard;
+  const Net = window.CribbageNet;
+
+  const SETTINGS_KEY = 'cribbage_settings_v1';
+  const SAVED_GAME_KEY = 'cribbage_saved_game_v1';
+  const TALLY_KEY = 'cribbage_match_tally_v1';
+  const PEG_SWATCHES = ['#d4a438', '#c83e3b', '#2b7a78', '#6b5ce7', '#e07a5f', '#43a047'];
+
+  const DEFAULT_SETTINGS = {
+    scoringStyle: 'auto',
+    targetScore: 121,
+    doubleSkunk: false,
+    callouts: 'on', // 'on' | 'reduced' | 'off'
+    sound: true,
+    aiDifficulty: 'club',
+    playerNames: ['Jade', 'Marcus', 'Sam', 'Alex'],
+    playerColors: ['#d4a438', '#c83e3b', '#2b7a78', '#6b5ce7']
+  };
+
+  // =========================================================================
+  // APPLICATION STATE
+  // =========================================================================
+
+  let settings = loadSettings();
+  let matchTally = loadTally();
+  let gameState = null;          // Full state locally (or sanitized state when online client)
+  let localSeatIndex = 0;        // Used in solo (0) and online (host=0, client=assigned seat)
+  let selectedDiscardIds = [];   // Currently selected card IDs in discard phase
+  let setupContext = {
+    mode: 'solo',                // 'solo' | 'pass' | 'partners' | 'online'
+    onlineTab: 'host',           // 'host' | 'join'
+    partnersVia: 'pass',         // 'pass' | 'online'
+    playerCount: 2,
+    partners: false
+  };
+
+  let aiTimer = null;
+  let mugginsClaimTimer = null;
+  let mugginsStealTimer = null;
+  let mugginsClaimEndTs = 0;
+  let mugginsStealEndTs = 0;
+  let lastRenderedGameOverId = null;
+  let calloutHideTimer = null;
+  let highlightNobsCardId = null;
+  let isOnlineGame = false;
+
+  const sound = Sound.createSoundEngine();
+  sound.setEnabled(settings.sound);
+  const banter = Banter.createBanterManager();
+  let boardCtrl = null;
+  let netMgr = null;
+
+  // Expose minimal debug/test hook for verification scripts (no secrets, local only)
+  window.__CRIBBAGE_APP__ = {
+    getState: () => gameState,
+    getSettings: () => settings,
+    getNet: () => netMgr,
+    getLocalSeatIndex: () => localSeatIndex
+  };
+
+  // =========================================================================
+  // STORAGE HELPERS
+  // =========================================================================
+
+  function loadSettings() {
+    try {
+      const raw = localStorage.getItem(SETTINGS_KEY);
+      if (raw) {
+        return Object.assign({}, DEFAULT_SETTINGS, JSON.parse(raw));
+      }
+    } catch (e) {}
+    return Object.assign({}, DEFAULT_SETTINGS);
+  }
+
+  function saveSettings() {
+    try {
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+    } catch (e) {}
+    sound.setEnabled(settings.sound);
+  }
+
+  function loadTally() {
+    try {
+      const raw = localStorage.getItem(TALLY_KEY);
+      if (raw) return JSON.parse(raw);
+    } catch (e) {}
+    return {};
+  }
+
+  function saveTally() {
+    try {
+      localStorage.setItem(TALLY_KEY, JSON.stringify(matchTally));
+    } catch (e) {}
+  }
+
+  function recordMatchWin(winnerName) {
+    if (!winnerName) return;
+    matchTally[winnerName] = (matchTally[winnerName] || 0) + 1;
+    saveTally();
+  }
+
+  function persistLocalGame() {
+    if (!gameState || gameState.mode === 'online') return;
+    try {
+      if (gameState.phase === 'gameover') {
+        localStorage.removeItem(SAVED_GAME_KEY);
+      } else {
+        localStorage.setItem(SAVED_GAME_KEY, JSON.stringify(gameState));
+      }
+    } catch (e) {}
+  }
+
+  function loadSavedLocalGame() {
+    try {
+      const raw = localStorage.getItem(SAVED_GAME_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.players && parsed.tracks && parsed.phase !== 'gameover') {
+        return parsed;
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  function clearSavedLocalGame() {
+    try { localStorage.removeItem(SAVED_GAME_KEY); } catch (e) {}
+  }
+
+  // =========================================================================
+  // DOM REFERENCES
+  // =========================================================================
+
+  const $ = (id) => document.getElementById(id);
+
+  const screens = {
+    home: $('screen-home'),
+    setup: $('screen-setup'),
+    lobby: $('screen-lobby'),
+    game: $('screen-game')
+  };
+
+  function showScreen(name) {
+    Object.entries(screens).forEach(([k, el]) => {
+      el.classList.toggle('hidden', k !== name);
+    });
+  }
+
+  // =========================================================================
+  // INITIALIZATION
+  // =========================================================================
+
+  function init() {
+    boardCtrl = Board.createBoardController($('board-container'), sound);
+    initOnlineManager();
+    bindHomeEvents();
+    bindSetupEvents();
+    bindLobbyEvents();
+    bindGameEvents();
+    bindModalEvents();
+    syncSettingsModalUI();
+    registerServiceWorker();
+
+    // Check URL for shareable online invite link (?room=XXXX)
+    const params = new URLSearchParams(window.location.search);
+    const inviteRoom = params.get('room');
+    if (inviteRoom && /^[A-Za-z0-9]{4}$/.test(inviteRoom.trim())) {
+      openSetup('online');
+      setOnlineTab('join');
+      $('join-code-input').value = inviteRoom.trim().toUpperCase();
+      $('join-name-input').value = settings.playerNames[0] || 'Guest';
+      return;
+    }
+
+    // Auto-resume unfinished local game on reopen!
+    const saved = loadSavedLocalGame();
+    if (saved) {
+      resumeSavedGame(saved);
+      return;
+    }
+
+    renderHome();
+    showScreen('home');
+  }
+
+  function registerServiceWorker() {
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('./sw.js').catch(() => {});
+    }
+  }
+
+  function initOnlineManager() {
+    netMgr = Net.createOnlineManager({
+      onLobbyUpdate: (lobby) => {
+        renderLobby(lobby);
+      },
+      onStateUpdate: (sanitizedState, seatIdx, banner) => {
+        isOnlineGame = true;
+        localSeatIndex = seatIdx;
+        gameState = sanitizedState;
+        selectedDiscardIds = selectedDiscardIds.filter(id =>
+          gameState.players[localSeatIndex] &&
+          gameState.players[localSeatIndex].hand.some(c => c.id === id)
+        );
+        showScreen('game');
+        renderGame(false);
+        if (banner) {
+          showCalloutBanner(banner);
+        }
+      },
+      onActionReceived: (seatIdx, action) => {
+        // Host executes validated client action on authoritative state
+        if (netMgr.getRole() !== 'host' || !gameState) return;
+        executeActionAuthoritative(seatIdx, action);
+      },
+      onStatusChange: (status) => {
+        const lobbyStatus = $('lobby-status-text');
+        if (lobbyStatus) lobbyStatus.textContent = status.message;
+        if (!status.connected && gameState && gameState.mode === 'online' && netMgr.getRole() === 'client') {
+          $('history-ticker').textContent = status.message;
+        }
+      },
+      onError: (msg) => {
+        const notice = $('setup-online-notice');
+        if (notice) {
+          notice.textContent = msg;
+          notice.classList.remove('hidden');
+        }
+      }
+    });
+  }
+
+  // =========================================================================
+  // HOME SCREEN
+  // =========================================================================
+
+  function renderHome() {
+    const saved = loadSavedLocalGame();
+    const banner = $('home-resume-banner');
+    if (saved) {
+      banner.classList.remove('hidden');
+      const modeLabel = saved.partners
+        ? 'Partners (4P)'
+        : saved.mode === 'solo'
+        ? `Solo (${capitalize(saved.aiDifficulty)})`
+        : `Pass & Play (${saved.playerCount}P)`;
+      $('resume-title').textContent = `Resume ${modeLabel}`;
+      $('resume-detail').textContent = saved.tracks.map(t => `${t.name}: ${t.score}`).join(' · ') + ` (Hand ${saved.handNumber})`;
+    } else {
+      banner.classList.add('hidden');
+    }
+
+    const tallyWrap = $('home-match-tally');
+    const chips = $('home-tally-chips');
+    const entries = Object.entries(matchTally).filter(([, v]) => v > 0);
+    if (entries.length > 0) {
+      tallyWrap.classList.remove('hidden');
+      chips.innerHTML = entries
+        .sort((a, b) => b[1] - a[1])
+        .map(([name, wins]) => `<span class="tally-chip">${escapeHtml(name)}: ${wins}</span>`)
+        .join('');
+    } else {
+      tallyWrap.classList.add('hidden');
+    }
+  }
+
+  function bindHomeEvents() {
+    document.querySelectorAll('[data-open-setup]').forEach(btn => {
+      btn.addEventListener('click', () => openSetup(btn.dataset.openSetup));
+    });
+    $('btn-resume-game').addEventListener('click', () => {
+      const saved = loadSavedLocalGame();
+      if (saved) resumeSavedGame(saved);
+    });
+    $('btn-discard-save').addEventListener('click', () => {
+      clearSavedLocalGame();
+      renderHome();
+    });
+    $('btn-reset-tally').addEventListener('click', () => {
+      matchTally = {};
+      saveTally();
+      renderHome();
+    });
+    $('btn-open-help').addEventListener('click', () => openModal('modal-help'));
+    $('btn-open-settings-home').addEventListener('click', () => openModal('modal-settings'));
+  }
+
+  function resumeSavedGame(saved) {
+    clearTimers();
+    isOnlineGame = false;
+    gameState = saved;
+    localSeatIndex = 0;
+    selectedDiscardIds = [];
+    lastRenderedGameOverId = null;
+    showScreen('game');
+    renderGame(true);
+    scheduleAIIfNeeded();
+  }
+
+  // =========================================================================
+  // SETUP SCREEN
+  // =========================================================================
+
+  function openSetup(mode) {
+    setupContext.mode = mode;
+    setupContext.onlineTab = 'host';
+    setupContext.partnersVia = 'pass';
+    setupContext.playerCount = mode === 'partners' ? 4 : 2;
+    setupContext.partners = mode === 'partners';
+
+    $('setup-online-notice').classList.add('hidden');
+    $('setup-scoring-style').value = settings.scoringStyle;
+    $('setup-target-score').value = String(settings.targetScore);
+
+    const titles = {
+      solo: 'Solo vs Computer',
+      pass: 'Pass & Play Setup',
+      partners: 'Partners (4 Players)',
+      online: 'Online by Room Code'
+    };
+    $('setup-title').textContent = titles[mode] || 'Game Setup';
+
+    // Show/hide relevant setup blocks
+    $('setup-online-tabs').classList.toggle('hidden', mode !== 'online');
+    $('setup-partners-transport').classList.toggle('hidden', mode !== 'partners');
+    $('setup-player-count').classList.toggle('hidden', mode !== 'pass' && mode !== 'online');
+    $('setup-ai-diff').classList.toggle('hidden', mode !== 'solo');
+
+    setOnlineTab('host');
+    updatePartnersTransportUI();
+    updatePlayerCountUI();
+    updateAIDiffUI();
+    renderSetupPlayers();
+    showScreen('setup');
+  }
+
+  function setOnlineTab(tab) {
+    setupContext.onlineTab = tab;
+    document.querySelectorAll('[data-online-tab]').forEach(b => {
+      b.classList.toggle('active', b.dataset.onlineTab === tab);
+    });
+    const isJoin = setupContext.mode === 'online' && tab === 'join';
+    $('setup-join-form').classList.toggle('hidden', !isJoin);
+    $('setup-host-form').classList.toggle('hidden', isJoin);
+    if (isJoin && !$('join-name-input').value) {
+      $('join-name-input').value = settings.playerNames[0] || 'Player';
+    }
+  }
+
+  function updatePartnersTransportUI() {
+    document.querySelectorAll('[data-partners-via]').forEach(b => {
+      b.classList.toggle('active', b.dataset.partnersVia === setupContext.partnersVia);
+    });
+    const isOnlinePartners = setupContext.mode === 'partners' && setupContext.partnersVia === 'online';
+    $('btn-start-game').textContent = (setupContext.mode === 'online' || isOnlinePartners)
+      ? 'Create Online Room'
+      : 'Deal Cards';
+  }
+
+  function updatePlayerCountUI() {
+    document.querySelectorAll('#player-count-seg .seg-btn').forEach(b => {
+      b.classList.toggle('active', Number(b.dataset.pcount) === setupContext.playerCount);
+    });
+    const showPartnersCheck = (setupContext.mode === 'pass' || setupContext.mode === 'online') && setupContext.playerCount === 4;
+    $('setup-partners-check-row').classList.toggle('hidden', !showPartnersCheck);
+    $('chk-partners-mode').checked = setupContext.partners;
+  }
+
+  function updateAIDiffUI() {
+    document.querySelectorAll('#ai-diff-seg .seg-btn').forEach(b => {
+      b.classList.toggle('active', b.dataset.aidiff === settings.aiDifficulty);
+    });
+  }
+
+  function renderSetupPlayers() {
+    const container = $('setup-players-list');
+    const isHostingOnline =
+      setupContext.mode === 'online' ||
+      (setupContext.mode === 'partners' && setupContext.partnersVia === 'online');
+
+    if (isHostingOnline) {
+      container.innerHTML = `
+        <label class="field-label" for="host-name-input">Your Name (Host · Seat 1)</label>
+        <input id="host-name-input" class="text-input" type="text" maxlength="20" value="${escapeAttr(settings.playerNames[0] || 'Host')}">
+      `;
+      return;
+    }
+
+    const count = setupContext.mode === 'solo' ? 2 : setupContext.playerCount;
+    const partners = setupContext.partners && count === 4;
+    let html = `<label class="field-label">Players &amp; Peg Colours</label>`;
+
+    for (let i = 0; i < count; i++) {
+      const defaultName =
+        setupContext.mode === 'solo' && i === 1
+          ? `Computer (${capitalize(settings.aiDifficulty)})`
+          : settings.playerNames[i] || `Player ${i + 1}`;
+      const teamLabel = partners ? (i % 2 === 0 ? 'Team A' : 'Team B') : `Player ${i + 1}`;
+      const colorIdx = partners ? (i % 2) : i;
+      const curColor = settings.playerColors[colorIdx] || PEG_SWATCHES[colorIdx % PEG_SWATCHES.length];
+
+      html += `<div class="player-setup-row">
+        <span class="player-seat-tag">${teamLabel}</span>
+        <input type="text" class="text-input setup-name-input" data-pidx="${i}" maxlength="18" value="${escapeAttr(defaultName)}" ${setupContext.mode === 'solo' && i === 1 ? '' : ''}>
+        <div class="color-swatches" data-color-group="${colorIdx}">
+          ${(!partners || i < 2) ? PEG_SWATCHES.slice(0, 4).map(hex => `
+            <button type="button" class="swatch-btn ${hex === curColor ? 'selected' : ''}" data-cidx="${colorIdx}" data-hex="${hex}" style="background:${hex}" aria-label="Peg colour ${hex}"></button>
+          `).join('') : `<span class="peg-dot" style="background:${curColor}"></span>`}
+        </div>
+      </div>`;
+    }
+    container.innerHTML = html;
+
+    container.querySelectorAll('.swatch-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.dataset.cidx);
+        settings.playerColors[idx] = btn.dataset.hex;
+        saveSettings();
+        renderSetupPlayers();
+      });
+    });
+  }
+
+  function bindSetupEvents() {
+    $('btn-setup-back').addEventListener('click', () => {
+      renderHome();
+      showScreen('home');
+    });
+
+    document.querySelectorAll('[data-online-tab]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        $('setup-online-notice').classList.add('hidden');
+        setOnlineTab(btn.dataset.onlineTab);
+      });
+    });
+
+    document.querySelectorAll('[data-partners-via]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        setupContext.partnersVia = btn.dataset.partnersVia;
+        updatePartnersTransportUI();
+        renderSetupPlayers();
+      });
+    });
+
+    document.querySelectorAll('#player-count-seg .seg-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        setupContext.playerCount = Number(btn.dataset.pcount);
+        if (setupContext.playerCount !== 4) setupContext.partners = false;
+        updatePlayerCountUI();
+        renderSetupPlayers();
+      });
+    });
+
+    $('chk-partners-mode').addEventListener('change', (e) => {
+      setupContext.partners = e.target.checked;
+      renderSetupPlayers();
+    });
+
+    document.querySelectorAll('#ai-diff-seg .seg-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        settings.aiDifficulty = btn.dataset.aidiff;
+        saveSettings();
+        updateAIDiffUI();
+        renderSetupPlayers();
+      });
+    });
+
+    $('btn-start-game').addEventListener('click', async () => {
+      settings.scoringStyle = $('setup-scoring-style').value;
+      settings.targetScore = Number($('setup-target-score').value) === 61 ? 61 : 121;
+      saveSettings();
+      syncSettingsModalUI();
+
+      const isHostingOnline =
+        setupContext.mode === 'online' ||
+        (setupContext.mode === 'partners' && setupContext.partnersVia === 'online');
+
+      if (isHostingOnline) {
+        const hostName = ($('host-name-input')?.value || settings.playerNames[0] || 'Host').trim();
+        settings.playerNames[0] = hostName;
+        saveSettings();
+        $('setup-online-notice').classList.add('hidden');
+        $('btn-start-game').disabled = true;
+        $('btn-start-game').textContent = 'Creating Room…';
+        const res = await netMgr.hostRoom({
+          hostName,
+          playerCount: setupContext.partners ? 4 : setupContext.playerCount,
+          partners: setupContext.partners,
+          scoringStyle: settings.scoringStyle,
+          targetScore: settings.targetScore,
+          doubleSkunk: settings.doubleSkunk,
+          aiDifficulty: settings.aiDifficulty,
+          colors: settings.playerColors
+        });
+        $('btn-start-game').disabled = false;
+        $('btn-start-game').textContent = 'Create Online Room';
+        if (res.ok) {
+          isOnlineGame = true;
+          localSeatIndex = 0;
+          showScreen('lobby');
+        }
+        return;
+      }
+
+      // Local game (Solo or Pass & Play)
+      const count = setupContext.mode === 'solo' ? 2 : setupContext.playerCount;
+      const partners = setupContext.partners && count === 4;
+      const nameInputs = document.querySelectorAll('.setup-name-input');
+      const players = [];
+      for (let i = 0; i < count; i++) {
+        const val = (nameInputs[i]?.value || `Player ${i + 1}`).trim();
+        if (!(setupContext.mode === 'solo' && i === 1)) {
+          settings.playerNames[i] = val;
+        }
+        const teamIdx = partners ? (i % 2) : i;
+        players.push({
+          name: val,
+          color: settings.playerColors[teamIdx] || E.DEFAULT_PEG_COLORS[teamIdx],
+          isAI: setupContext.mode === 'solo' && i === 1
+        });
+      }
+      saveSettings();
+
+      startNewLocalGame({
+        mode: setupContext.mode === 'solo' ? 'solo' : 'pass',
+        playerCount: count,
+        partners,
+        aiDifficulty: settings.aiDifficulty,
+        scoringStyle: settings.scoringStyle,
+        targetScore: settings.targetScore,
+        doubleSkunk: settings.doubleSkunk,
+        players
+      });
+    });
+
+    $('btn-join-room').addEventListener('click', async () => {
+      const code = $('join-code-input').value.trim().toUpperCase();
+      const name = ($('join-name-input').value || settings.playerNames[0] || 'Guest').trim();
+      settings.playerNames[0] = name;
+      saveSettings();
+
+      $('setup-online-notice').classList.add('hidden');
+      $('btn-join-room').disabled = true;
+      $('btn-join-room').textContent = 'Connecting…';
+      const res = await netMgr.joinRoom(code, name);
+      $('btn-join-room').disabled = false;
+      $('btn-join-room').textContent = 'Join Room';
+      if (res.ok) {
+        isOnlineGame = true;
+        localSeatIndex = res.seatIndex;
+        if (!res.lobby.started) {
+          showScreen('lobby');
+        }
+      }
+    });
+  }
+
+  // =========================================================================
+  // ONLINE LOBBY
+  // =========================================================================
+
+  function renderLobby(lobby) {
+    if (!lobby) return;
+    $('lobby-room-code').textContent = lobby.roomCode;
+    const joinedCount = lobby.seats.filter(s => s.connected || s.isAI).length;
+    $('lobby-status-text').textContent =
+      joinedCount >= lobby.maxPlayers
+        ? 'All seats ready! Host can deal.'
+        : `Waiting for players (${joinedCount} / ${lobby.maxPlayers} joined)…`;
+
+    const isHost = netMgr.getRole() === 'host';
+    $('lobby-host-controls').classList.toggle('hidden', !isHost);
+    $('btn-lobby-start').disabled = joinedCount < lobby.maxPlayers;
+
+    const list = $('lobby-seats');
+    list.innerHTML = lobby.seats.map((s) => {
+      const teamText = lobby.partners ? ` · Team ${s.index % 2 === 0 ? 'A' : 'B'}` : '';
+      const badge = s.isAI
+        ? `<span class="seat-badge-online">AI Stand-in</span>`
+        : s.connected
+        ? `<span class="seat-badge-online">Connected</span>`
+        : `<span class="seat-badge-waiting">Open Seat</span>`;
+      const fillBtn = isHost && !s.connected && !s.isAI
+        ? `<button type="button" class="btn btn-secondary btn-sm" data-lobby-ai="${s.index}">Add AI</button>`
+        : '';
+      return `<div class="lobby-seat-item">
+        <div style="display:flex;align-items:center;gap:8px;">
+          <span class="peg-dot" style="background:${s.color}"></span>
+          <strong>${escapeHtml(s.name || `Seat ${s.index + 1}`)}</strong>
+          <span style="font-size:0.8rem;opacity:0.75">${s.index === 0 ? 'Host' : ''}${teamText}</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;">
+          ${fillBtn}
+          ${badge}
+        </div>
+      </div>`;
+    }).join('');
+
+    list.querySelectorAll('[data-lobby-ai]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        netMgr.replaceSeatWithAI(Number(btn.dataset.lobbyAi));
+      });
+    });
+  }
+
+  function bindLobbyEvents() {
+    $('btn-lobby-leave').addEventListener('click', () => {
+      netMgr.cleanup();
+      isOnlineGame = false;
+      renderHome();
+      showScreen('home');
+    });
+
+    $('btn-copy-code').addEventListener('click', () => {
+      const code = netMgr.getRoomCode();
+      if (navigator.clipboard && code) {
+        navigator.clipboard.writeText(code).catch(() => {});
+        $('btn-copy-code').textContent = 'Copied!';
+        setTimeout(() => { $('btn-copy-code').textContent = 'Copy Code'; }, 1400);
+      }
+    });
+
+    $('btn-copy-link').addEventListener('click', () => {
+      const code = netMgr.getRoomCode();
+      const url = `${window.location.origin}${window.location.pathname}?room=${code}`;
+      if (navigator.clipboard && code) {
+        navigator.clipboard.writeText(url).catch(() => {});
+        $('btn-copy-link').textContent = 'Link Copied!';
+        setTimeout(() => { $('btn-copy-link').textContent = 'Copy Invite Link'; }, 1400);
+      }
+    });
+
+    $('btn-lobby-start').addEventListener('click', () => {
+      const lobby = netMgr.getLobby();
+      if (!lobby || netMgr.getRole() !== 'host') return;
+      startOnlineHostGame(lobby);
+    });
+  }
+
+  function startOnlineHostGame(lobby) {
+    clearTimers();
+    isOnlineGame = true;
+    localSeatIndex = 0;
+    selectedDiscardIds = [];
+    lastRenderedGameOverId = null;
+
+    gameState = E.createGame({
+      mode: 'online',
+      playerCount: lobby.maxPlayers,
+      partners: lobby.partners,
+      aiDifficulty: lobby.aiDifficulty,
+      scoringStyle: lobby.scoringStyle,
+      targetScore: lobby.targetScore,
+      doubleSkunk: lobby.doubleSkunk,
+      players: lobby.seats.map(s => ({
+        name: s.name || `Player ${s.index + 1}`,
+        color: s.color,
+        isAI: s.isAI,
+        peerId: s.peerId,
+        connected: s.connected
+      }))
+    });
+    E.startHand(gameState);
+    sound.playCard();
+    showScreen('game');
+    broadcastAndRenderHost();
+    scheduleAIIfNeeded();
+  }
+
+  // =========================================================================
+  // GAME ENGINE LIFECYCLE & ACTION DISPATCH
+  // =========================================================================
+
+  function startNewLocalGame(config) {
+    clearTimers();
+    isOnlineGame = false;
+    localSeatIndex = 0;
+    selectedDiscardIds = [];
+    lastRenderedGameOverId = null;
+
+    gameState = E.createGame(config);
+    E.startHand(gameState);
+    sound.playCard();
+    persistLocalGame();
+    showScreen('game');
+    renderGame(true);
+    scheduleAIIfNeeded();
+  }
+
+  function clearTimers() {
+    if (aiTimer) { clearTimeout(aiTimer); aiTimer = null; }
+    if (mugginsClaimTimer) { clearInterval(mugginsClaimTimer); mugginsClaimTimer = null; }
+    if (mugginsStealTimer) { clearInterval(mugginsStealTimer); mugginsStealTimer = null; }
+  }
+
+  function dispatchAction(actorIndex, action) {
+    if (!gameState) return;
+    if (gameState.mode === 'online' && netMgr.getRole() === 'client') {
+      netMgr.sendAction(action);
+      return;
+    }
+    executeActionAuthoritative(actorIndex, action);
+  }
+
+  function executeActionAuthoritative(actorIndex, action) {
+    if (!gameState) return;
+    let res = { ok: false };
+
+    if (action.type === 'discard') {
+      res = E.discardToCrib(gameState, actorIndex, action.cardIds);
+      if (res.ok) sound.playCard();
+    } else if (action.type === 'play_card') {
+      res = E.playPeggingCard(gameState, actorIndex, action.cardId);
+      if (res.ok) sound.playCard();
+    } else if (action.type === 'go') {
+      res = E.declareGo(gameState, actorIndex);
+    } else if (action.type === 'muggins_claim') {
+      res = E.claimMugginsScore(gameState, actorIndex, action.points);
+    } else if (action.type === 'muggins_call') {
+      res = E.callMuggins(gameState, actorIndex);
+      if (res.ok) sound.playMuggins();
+    } else if (action.type === 'muggins_pass') {
+      res = E.closeMugginsWindow(gameState);
+    } else if (action.type === 'show_next') {
+      res = E.advanceShow(gameState);
+      if (res.ok && res.newHand) sound.playCard();
+    } else if (action.type === 'rematch') {
+      if (gameState.mode === 'online') {
+        const lobby = netMgr.getLobby();
+        if (lobby) startOnlineHostGame(lobby);
+        return;
+      }
+      startNewLocalGame({
+        mode: gameState.mode,
+        playerCount: gameState.playerCount,
+        partners: gameState.partners,
+        aiDifficulty: gameState.aiDifficulty,
+        scoringStyle: settings.scoringStyle,
+        targetScore: settings.targetScore,
+        doubleSkunk: settings.doubleSkunk,
+        players: gameState.players.map(p => ({ name: p.name, color: p.color, isAI: p.isAI }))
+      });
+      return;
+    }
+
+    if (!res.ok) return;
+
+    // Pick strongest banter banner from pending events
+    let topBanner = null;
+    for (const ev of gameState.pendingEvents) {
+      const b = banter.fromEvent(ev, gameState, settings.callouts);
+      if (b) topBanner = pickHigherPriorityBanner(topBanner, b);
+    }
+
+    selectedDiscardIds = [];
+    persistLocalGame();
+
+    if (gameState.mode === 'online' && netMgr.getRole() === 'host') {
+      broadcastAndRenderHost(topBanner);
+    } else {
+      renderGame(false);
+      if (topBanner) showCalloutBanner(topBanner);
+    }
+
+    scheduleAIIfNeeded();
+  }
+
+  function broadcastAndRenderHost(banner = null) {
+    if (!gameState) return;
+    netMgr.broadcastGameState(gameState, banner);
+    renderGame(false);
+    if (banner) showCalloutBanner(banner);
+  }
+
+  function pickHigherPriorityBanner(current, next) {
+    if (!current) return next;
+    const rank = {
+      ambient: 1, normal: 2, sympathy: 3, heels: 4, knobs: 5,
+      muggins: 6, big: 7, twenty_nine: 8, win: 9, skunk: 10, double_skunk: 11
+    };
+    return (rank[next.style] || 0) >= (rank[current.style] || 0) ? next : current;
+  }
+
+  // =========================================================================
+  // AI TURN SCHEDULER (Host / Local only)
+  // =========================================================================
+
+  function scheduleAIIfNeeded() {
+    if (aiTimer) { clearTimeout(aiTimer); aiTimer = null; }
+    if (!gameState || gameState.phase === 'gameover') return;
+    if (gameState.mode === 'online' && netMgr.getRole() === 'client') return;
+
+    // 1. Discard phase: any AI player who hasn't discarded yet
+    if (gameState.phase === 'discard') {
+      const aiPlayer = gameState.players.find(p => p.isAI && !p.discarded);
+      if (aiPlayer) {
+        aiTimer = setTimeout(() => {
+          const ids = AI.chooseDiscard(gameState, aiPlayer.index, gameState.aiDifficulty);
+          executeActionAuthoritative(aiPlayer.index, { type: 'discard', cardIds: ids });
+        }, 420);
+      }
+      return;
+    }
+
+    // 2. Pegging phase: current turn player is AI
+    if (gameState.phase === 'pegging') {
+      const turnPlayer = gameState.players[gameState.pegging.turnIndex];
+      if (turnPlayer && turnPlayer.isAI) {
+        aiTimer = setTimeout(() => {
+          const cardId = AI.choosePeggingCard(gameState, turnPlayer.index, gameState.aiDifficulty);
+          if (cardId) {
+            executeActionAuthoritative(turnPlayer.index, { type: 'play_card', cardId });
+          } else {
+            executeActionAuthoritative(turnPlayer.index, { type: 'go' });
+          }
+        }, 560);
+      }
+      return;
+    }
+
+    // 3. Show phase in Muggins mode:
+    if (gameState.phase === 'show' && gameState.scoringStyle === 'muggins') {
+      const entry = gameState.show.queue[gameState.show.currentIndex];
+      if (!entry) return;
+      const owner = gameState.players[entry.ownerIndex];
+
+      // AI owns the hand and hasn't claimed yet -> AI claims optimally!
+      if (owner.isAI && entry.claimed === null) {
+        aiTimer = setTimeout(() => {
+          executeActionAuthoritative(owner.index, {
+            type: 'muggins_claim',
+            points: entry.scoreResult.total
+          });
+        }, 700);
+        return;
+      }
+
+      // Human underclaimed and an opposing AI is present -> AI may call Muggins!
+      if (entry.mugginsOpen) {
+        const aiOpp = gameState.players.find(p => p.isAI && p.teamIndex !== owner.teamIndex);
+        if (aiOpp && AI.shouldCallMuggins(gameState, gameState.aiDifficulty)) {
+          aiTimer = setTimeout(() => {
+            if (gameState.phase === 'show') {
+              const cur = gameState.show.queue[gameState.show.currentIndex];
+              if (cur && cur.mugginsOpen) {
+                executeActionAuthoritative(aiOpp.index, { type: 'muggins_call' });
+              }
+            }
+          }, 1100);
+        }
+      }
+    }
+  }
+
+  // =========================================================================
+  // DETERMINE ACTIVE VIEWER (Respecting Pass-and-Play Privacy!)
+  // =========================================================================
+
+  function getActiveViewerIndex() {
+    if (!gameState) return 0;
+    if (gameState.mode === 'solo') return 0;
+    if (gameState.mode === 'online') return localSeatIndex;
+    // Pass-and-play:
+    if (gameState.privacyGate && gameState.privacyGate.active) return null;
+    if (gameState.phase === 'discard') return gameState.discardTurnIndex;
+    if (gameState.phase === 'pegging') return gameState.pegging.turnIndex;
+    return gameState.dealerIndex;
+  }
+
+  // =========================================================================
+  // GAME RENDERING
+  // =========================================================================
+
+  function renderGame(instantBoard = false) {
+    if (!gameState) return;
+
+    // 1. Top bar badges & score pills
+    const modeLabel = gameState.partners
+      ? 'Partners'
+      : gameState.mode === 'solo'
+      ? `Solo · ${capitalize(gameState.aiDifficulty)}`
+      : gameState.mode === 'online'
+      ? `Online (${gameState.playerCount}P)`
+      : `Pass & Play (${gameState.playerCount}P)`;
+    $('game-mode-badge').textContent = modeLabel;
+
+    const roomBadge = $('game-room-badge');
+    if (gameState.mode === 'online' && netMgr.getRoomCode()) {
+      roomBadge.textContent = `Room ${netMgr.getRoomCode()}`;
+      roomBadge.classList.remove('hidden');
+    } else {
+      roomBadge.classList.add('hidden');
+    }
+
+    $('game-score-pills').innerHTML = gameState.tracks.map(t => `
+      <span class="score-pill">
+        <span class="peg-dot" style="background:${t.color}"></span>
+        <span>${escapeHtml(t.name)}</span>
+        <strong>${t.score}</strong>
+      </span>
+    `).join('');
+
+    // 2. Dark walnut board & pegs
+    boardCtrl.update(gameState, instantBoard);
+
+    // 3. Pass-and-Play Privacy Curtain — STRICTLY UNMOUNT HAND FROM DOM WHEN ACTIVE!
+    const curtain = $('privacy-curtain');
+    if (gameState.mode === 'pass' && gameState.privacyGate && gameState.privacyGate.active) {
+      const nextPlayer = gameState.players[gameState.privacyGate.targetPlayerIndex];
+      $('privacy-next-name').textContent = nextPlayer ? nextPlayer.name : 'Next Player';
+      $('privacy-reason').textContent =
+        gameState.privacyGate.reason === 'discard'
+          ? `Select ${E.discardCountForPlayer(gameState)} card${E.discardCountForPlayer(gameState) > 1 ? 's' : ''} for ${gameState.players[gameState.dealerIndex].name}'s crib.`
+          : `Your turn to peg (running count: ${gameState.pegging.count}).`;
+      curtain.classList.remove('hidden');
+      // Guarantee NO player cards are in the DOM while gate is closed
+      $('player-hand').innerHTML = '';
+      $('active-player-name').textContent = 'Hidden';
+      $('btn-discard-confirm').classList.add('hidden');
+      $('btn-declare-go').classList.add('hidden');
+      return;
+    } else {
+      curtain.classList.add('hidden');
+    }
+
+    const viewerIdx = getActiveViewerIndex();
+    const isHostOnline = gameState.mode === 'online' && netMgr.getRole() === 'host';
+
+    // 4. Opponents strip
+    renderOpponentsBar(viewerIdx, isHostOnline);
+
+    // 5. Starter & Crib
+    renderStarterAndCrib();
+
+    // 6. Center Play Area (Pegging vs Show)
+    if (gameState.phase === 'show') {
+      $('pegging-view').classList.add('hidden');
+      $('show-view').classList.remove('hidden');
+      renderShowView();
+    } else {
+      $('show-view').classList.add('hidden');
+      $('pegging-view').classList.remove('hidden');
+      renderPeggingView(viewerIdx);
+    }
+
+    // 7. History ticker
+    $('history-ticker').textContent =
+      gameState.history.length > 0
+        ? gameState.history[0].text
+        : `Hand ${gameState.handNumber} · ${gameState.players[gameState.dealerIndex].name}'s crib`;
+
+    // 8. Bottom Hand Dock
+    renderHandDock(viewerIdx);
+
+    // 9. Game Over Modal
+    if (gameState.phase === 'gameover' && gameState.winner) {
+      if (lastRenderedGameOverId !== gameState.id) {
+        lastRenderedGameOverId = gameState.id;
+        recordMatchWin(gameState.winner.name);
+        if (gameState.winner.skunk || gameState.winner.doubleSkunk) {
+          sound.playSkunk();
+        } else {
+          sound.playCelebrate();
+        }
+        setTimeout(() => openGameOverModal(), 1100);
+      }
+    }
+  }
+
+  function renderOpponentsBar(viewerIdx, isHostOnline) {
+    const bar = $('opponents-bar');
+    const others = gameState.players.filter(p => p.index !== viewerIdx);
+    bar.innerHTML = others.map(p => {
+      const isTurn =
+        (gameState.phase === 'pegging' && gameState.pegging.turnIndex === p.index) ||
+        (gameState.phase === 'discard' && !p.discarded && (gameState.mode !== 'pass' || gameState.discardTurnIndex === p.index));
+      const isDealer = p.index === gameState.dealerIndex;
+      const cardsLeft = gameState.phase === 'pegging' ? p.pegHand.length : p.hand.length;
+      const disconnected = gameState.mode === 'online' && !p.connected && !p.isAI;
+      const replaceBtn = isHostOnline && !p.isAI && (disconnected || gameState.phase !== 'gameover')
+        ? `<button type="button" class="btn btn-crimson btn-ai-takeover" data-replace-ai="${p.index}" title="Replace with AI stand-in">${disconnected ? 'Replace w/ AI' : 'AI Stand-in'}</button>`
+        : '';
+      return `<div class="opp-chip ${isTurn ? 'is-turn' : ''} ${disconnected ? 'is-disconnected' : ''}">
+        <span class="peg-dot" style="background:${p.color}"></span>
+        <strong>${escapeHtml(p.name)}</strong>
+        ${isDealer ? '<span class="dealer-chip">DEALER</span>' : ''}
+        <span class="opp-cards-mini">${cardsLeft} card${cardsLeft === 1 ? '' : 's'}</span>
+        ${disconnected ? '<span style="color:#fca5a5;font-weight:800;font-size:0.74rem;">Offline</span>' : ''}
+        ${replaceBtn}
+      </div>`;
+    }).join('');
+
+    bar.querySelectorAll('[data-replace-ai]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const seatIdx = Number(btn.dataset.replaceAi);
+        if (netMgr.replaceSeatWithAI(seatIdx)) {
+          renderGame(false);
+          scheduleAIIfNeeded();
+        }
+      });
+    });
+  }
+
+  function renderStarterAndCrib() {
+    const starterSlot = $('starter-slot');
+    if (gameState.starter) {
+      starterSlot.innerHTML = '';
+      starterSlot.appendChild(createCardElement(gameState.starter, { size: 'sm' }));
+    } else {
+      starterSlot.innerHTML = '';
+      starterSlot.appendChild(createCardBackElement('sm'));
+    }
+
+    const dealerName = gameState.players[gameState.dealerIndex].name;
+    $('crib-owner-label').textContent = `${dealerName}'s Crib`;
+    const cribSlot = $('crib-slot');
+    cribSlot.innerHTML = '';
+    if (gameState.crib.length > 0) {
+      cribSlot.appendChild(createCardBackElement('sm'));
+      const badge = document.createElement('span');
+      badge.className = 'crib-count-badge';
+      badge.textContent = String(gameState.crib.length);
+      cribSlot.appendChild(badge);
+    }
+  }
+
+  function renderPeggingView(viewerIdx) {
+    $('peg-count-value').textContent = String(gameState.pegging.count);
+
+    const pile = $('pegging-pile');
+    pile.innerHTML = '';
+    if (gameState.pegging.sequence.length === 0) {
+      pile.innerHTML = `<span class="pegging-empty">${
+        gameState.phase === 'discard' ? 'Select cards to feed the crib' : 'Lead any card to start the count'
+      }</span>`;
+    } else {
+      for (const entry of gameState.pegging.sequence) {
+        const cardEl = createCardElement(entry.card, { size: 'md' });
+        const ownerDot = document.createElement('span');
+        ownerDot.className = 'peg-owner-tag';
+        ownerDot.style.background = gameState.players[entry.playerIndex].color;
+        cardEl.appendChild(ownerDot);
+        pile.appendChild(cardEl);
+      }
+    }
+
+    const prompt = $('turn-prompt');
+    if (gameState.phase === 'discard') {
+      const me = gameState.players[viewerIdx];
+      const needed = E.discardCountForPlayer(gameState);
+      if (me && !me.discarded) {
+        prompt.textContent = `Tap ${needed} card${needed > 1 ? 's' : ''} to discard to ${gameState.players[gameState.dealerIndex].name}'s crib (${selectedDiscardIds.length}/${needed})`;
+      } else {
+        prompt.textContent = 'Waiting for other players to discard…';
+      }
+    } else if (gameState.phase === 'pegging') {
+      const turnPlayer = gameState.players[gameState.pegging.turnIndex];
+      if (turnPlayer.index === viewerIdx) {
+        const legal = E.getLegalPeggingCards(gameState, viewerIdx);
+        prompt.textContent = legal.length > 0
+          ? `Your turn — tap a card to play (count ${gameState.pegging.count})`
+          : `No card fits 31 — tap Say "Go"`;
+      } else {
+        prompt.textContent = gameState.pegging.lastEventText || `${turnPlayer.name}'s turn…`;
+      }
+    } else if (gameState.phase === 'gameover') {
+      prompt.textContent = `${gameState.winner.name} pegged out!`;
+    }
+  }
+
+  function renderShowView() {
+    const entry = gameState.show.queue[gameState.show.currentIndex];
+    if (!entry) return;
+
+    const owner = gameState.players[entry.ownerIndex];
+    $('show-owner-badge').textContent = entry.isCrib
+      ? `${owner.name}'s Crib`
+      : `${owner.name}'s Hand`;
+    $('show-order-badge').textContent = `Counting ${gameState.show.currentIndex + 1} of ${gameState.show.queue.length}`;
+
+    // Render 4 cards + starter
+    const row = $('show-cards-row');
+    row.innerHTML = '';
+    for (const c of entry.cards) {
+      const isNobs = highlightNobsCardId && c.id === highlightNobsCardId;
+      row.appendChild(createCardElement(c, { size: 'md', nobsHighlight: isNobs }));
+    }
+    if (gameState.starter) {
+      const sep = document.createElement('span');
+      sep.className = 'show-plus-sep';
+      sep.textContent = '+';
+      row.appendChild(sep);
+      row.appendChild(createCardElement(gameState.starter, { size: 'md' }));
+    }
+
+    const isAuto = gameState.scoringStyle === 'auto';
+    $('show-auto-panel').classList.toggle('hidden', !isAuto);
+    $('show-muggins-panel').classList.toggle('hidden', isAuto);
+
+    if (isAuto) {
+      stopMugginsTimers();
+      const res = entry.scoreResult;
+      $('show-total-badge').textContent = `${res.total} pt${res.total === 1 ? '' : 's'}`;
+      $('show-chant').textContent = res.chant;
+      $('show-items-list').innerHTML = res.items.length > 0
+        ? res.items.map(it => `<li>${escapeHtml(it.label)} <strong>+${it.points}</strong></li>`).join('')
+        : '<li>No scoring combinations (0 pts)</li>';
+
+      const isLast = gameState.show.currentIndex === gameState.show.queue.length - 1;
+      const canAdvance = gameState.mode !== 'online' || netMgr.getRole() === 'host';
+      $('btn-show-next').textContent = isLast ? 'Deal Next Hand' : 'Next Hand →';
+      $('btn-show-next').classList.toggle('hidden', !canAdvance);
+    } else {
+      renderMugginsPanel(entry);
+    }
+  }
+
+  function stopMugginsTimers() {
+    if (mugginsClaimTimer) { clearInterval(mugginsClaimTimer); mugginsClaimTimer = null; }
+    if (mugginsStealTimer) { clearInterval(mugginsStealTimer); mugginsStealTimer = null; }
+  }
+
+  function renderMugginsPanel(entry) {
+    const owner = gameState.players[entry.ownerIndex];
+    const claimBox = $('muggins-claim-box');
+    const stealBox = $('muggins-steal-box');
+    const resolvedBox = $('muggins-resolved-box');
+
+    const viewerIdx = getActiveViewerIndex();
+    const canClaimHere =
+      !owner.isAI &&
+      (gameState.mode !== 'online' || viewerIdx === entry.ownerIndex);
+
+    // State 1: Waiting for owner to claim
+    if (entry.claimed === null) {
+      claimBox.classList.remove('hidden');
+      stealBox.classList.add('hidden');
+      resolvedBox.classList.add('hidden');
+
+      if (owner.isAI) {
+        $('muggins-claim-prompt').textContent = `${owner.name} is counting their ${entry.isCrib ? 'crib' : 'hand'}…`;
+        $('btn-submit-claim').disabled = true;
+      } else if (!canClaimHere) {
+        $('muggins-claim-prompt').textContent = `Waiting for ${owner.name} to claim points…`;
+        $('btn-submit-claim').disabled = true;
+      } else {
+        $('muggins-claim-prompt').textContent = `${owner.name}: count your ${entry.isCrib ? 'crib' : 'hand'} and claim your points!`;
+        $('btn-submit-claim').disabled = false;
+        startMugginsClaimCountdown(entry.ownerIndex);
+      }
+      return;
+    }
+
+    // State 2: Owner under-claimed -> Muggins Steal Window open!
+    if (entry.mugginsOpen) {
+      claimBox.classList.add('hidden');
+      stealBox.classList.remove('hidden');
+      resolvedBox.classList.add('hidden');
+
+      $('muggins-steal-prompt').textContent =
+        `${owner.name} claimed ${entry.claimed}. Missed points on the table — call Muggins to steal!`;
+
+      const btnsWrap = $('muggins-steal-buttons');
+      const opponents = gameState.players.filter(p => p.teamIndex !== owner.teamIndex);
+
+      if (gameState.mode === 'online') {
+        const me = gameState.players[localSeatIndex];
+        const canISteal = me && me.teamIndex !== owner.teamIndex;
+        btnsWrap.innerHTML = canISteal
+          ? `<button type="button" class="btn btn-crimson btn-lg" data-muggins-caller="${me.index}">MUGGINS! Steal Missed Points</button>`
+          : `<span style="opacity:0.8">Opponents may call Muggins…</span>`;
+      } else {
+        // Solo or Pass-and-Play: show Muggins button for each human opponent
+        const humanOpps = opponents.filter(p => !p.isAI);
+        if (humanOpps.length > 0) {
+          btnsWrap.innerHTML = humanOpps.map(opp =>
+            `<button type="button" class="btn btn-crimson btn-lg" data-muggins-caller="${opp.index}">MUGGINS! (${escapeHtml(opp.name)})</button>`
+          ).join('');
+        } else {
+          btnsWrap.innerHTML = `<span style="opacity:0.85">${opponents[0]?.name || 'Opponent'} is inspecting your count…</span>`;
+        }
+      }
+
+      btnsWrap.querySelectorAll('[data-muggins-caller]').forEach(b => {
+        b.addEventListener('click', () => {
+          stopMugginsTimers();
+          dispatchAction(Number(b.dataset.mugginsCaller), { type: 'muggins_call' });
+        });
+      });
+
+      const canPass = gameState.mode !== 'online' || netMgr.getRole() === 'host';
+      $('btn-muggins-pass').classList.toggle('hidden', !canPass);
+      startMugginsStealCountdown();
+      return;
+    }
+
+    // State 3: Resolved — show full breakdown + Continue
+    stopMugginsTimers();
+    claimBox.classList.add('hidden');
+    stealBox.classList.add('hidden');
+    resolvedBox.classList.remove('hidden');
+
+    const res = entry.scoreResult;
+    let verdict;
+    if (entry.mugginsStolen > 0) {
+      const thief = gameState.players[entry.mugginsWinnerIndex].name;
+      verdict = `MUGGINS! ${owner.name} claimed ${entry.credited} of ${res.total} — ${thief} stole ${entry.mugginsStolen}!`;
+    } else if (entry.overclaimed) {
+      verdict = `${owner.name} claimed ${entry.claimed}, corrected to actual ${res.total} pts.`;
+    } else if (entry.credited < res.total) {
+      verdict = `${owner.name} claimed ${entry.credited} of ${res.total} (nobody called Muggins!).`;
+    } else {
+      verdict = `Spot on! ${owner.name} claimed ${res.total} pts.`;
+    }
+
+    $('muggins-resolved-verdict').textContent = verdict;
+    $('muggins-resolved-chant').textContent = res ? res.chant : '';
+    $('muggins-resolved-list').innerHTML = res && res.items.length > 0
+      ? res.items.map(it => `<li>${escapeHtml(it.label)} <strong>+${it.points}</strong></li>`).join('')
+      : '<li>0 points</li>';
+
+    const isLast = gameState.show.currentIndex === gameState.show.queue.length - 1;
+    const canAdvance = gameState.mode !== 'online' || netMgr.getRole() === 'host';
+    $('btn-muggins-next').textContent = isLast ? 'Deal Next Hand' : 'Next Hand →';
+    $('btn-muggins-next').classList.toggle('hidden', !canAdvance);
+  }
+
+  function startMugginsClaimCountdown(ownerIdx) {
+    if (mugginsClaimTimer) return;
+    const durationMs = 25000;
+    mugginsClaimEndTs = Date.now() + durationMs;
+    const bar = $('muggins-timer-bar');
+    bar.style.width = '100%';
+    mugginsClaimTimer = setInterval(() => {
+      const left = Math.max(0, mugginsClaimEndTs - Date.now());
+      bar.style.width = `${(left / durationMs) * 100}%`;
+      if (left <= 0) {
+        stopMugginsTimers();
+        const val = parseInt($('input-claim-value').value, 10) || 0;
+        dispatchAction(ownerIdx, { type: 'muggins_claim', points: val });
+      }
+    }, 200);
+  }
+
+  function startMugginsStealCountdown() {
+    if (mugginsStealTimer) return;
+    const durationMs = 10000;
+    mugginsStealEndTs = Date.now() + durationMs;
+    const bar = $('muggins-steal-timer-bar');
+    bar.style.width = '100%';
+    mugginsStealTimer = setInterval(() => {
+      const left = Math.max(0, mugginsStealEndTs - Date.now());
+      bar.style.width = `${(left / durationMs) * 100}%`;
+      if (left <= 0) {
+        stopMugginsTimers();
+        if (gameState.mode !== 'online' || netMgr.getRole() === 'host') {
+          dispatchAction(0, { type: 'muggins_pass' });
+        }
+      }
+    }, 200);
+  }
+
+  function renderHandDock(viewerIdx) {
+    const handEl = $('player-hand');
+    const discardBtn = $('btn-discard-confirm');
+    const goBtn = $('btn-declare-go');
+
+    if (viewerIdx === null || !gameState.players[viewerIdx]) {
+      handEl.innerHTML = '';
+      discardBtn.classList.add('hidden');
+      goBtn.classList.add('hidden');
+      return;
+    }
+
+    const player = gameState.players[viewerIdx];
+    $('active-player-dot').style.background = player.color;
+    $('active-player-name').textContent = player.name;
+    $('active-dealer-tag').classList.toggle('hidden', player.index !== gameState.dealerIndex);
+
+    handEl.innerHTML = '';
+    discardBtn.classList.add('hidden');
+    goBtn.classList.add('hidden');
+
+    if (gameState.phase === 'discard') {
+      const needed = E.discardCountForPlayer(gameState);
+      const canAct = !player.discarded && !player.isAI && (gameState.mode !== 'pass' || gameState.discardTurnIndex === viewerIdx);
+
+      for (const card of player.hand) {
+        if (card.hidden) continue;
+        const selected = selectedDiscardIds.includes(card.id);
+        const el = createCardElement(card, {
+          interactive: canAct,
+          selected,
+          disabled: !canAct
+        });
+        if (canAct) {
+          el.addEventListener('click', () => toggleDiscardCard(card.id, needed));
+        }
+        handEl.appendChild(el);
+      }
+
+      if (canAct) {
+        discardBtn.classList.remove('hidden');
+        discardBtn.disabled = selectedDiscardIds.length !== needed;
+        discardBtn.textContent = `Send ${needed} to Crib`;
+      }
+      return;
+    }
+
+    if (gameState.phase === 'pegging') {
+      const isMyTurn = gameState.pegging.turnIndex === viewerIdx && !player.isAI;
+      const legalIds = new Set(E.getLegalPeggingCards(gameState, viewerIdx).map(c => c.id));
+
+      for (const card of player.pegHand) {
+        if (card.hidden) continue;
+        const playable = isMyTurn && legalIds.has(card.id);
+        const el = createCardElement(card, {
+          interactive: playable,
+          disabled: isMyTurn ? !playable : false
+        });
+        if (playable) {
+          el.addEventListener('click', () => {
+            dispatchAction(viewerIdx, { type: 'play_card', cardId: card.id });
+          });
+        }
+        handEl.appendChild(el);
+      }
+
+      if (isMyTurn && legalIds.size === 0) {
+        goBtn.classList.remove('hidden');
+      }
+      return;
+    }
+
+    // In Show or Game Over, show viewer's full 4-card hand calmly
+    for (const card of player.hand) {
+      if (card.hidden) continue;
+      handEl.appendChild(createCardElement(card, { disabled: false }));
+    }
+  }
+
+  function toggleDiscardCard(cardId, maxSelect) {
+    const idx = selectedDiscardIds.indexOf(cardId);
+    if (idx >= 0) {
+      selectedDiscardIds.splice(idx, 1);
+    } else {
+      if (selectedDiscardIds.length >= maxSelect) {
+        selectedDiscardIds.shift();
+      }
+      selectedDiscardIds.push(cardId);
+    }
+    sound.playCard();
+    renderGame(false);
+  }
+
+  // =========================================================================
+  // CRISP CODE-DRAWN CARD BUILDERS
+  // =========================================================================
+
+  function createCardElement(card, opts = {}) {
+    const isRed = card.suit === 'H' || card.suit === 'D';
+    const rankStr = E.RANK_LABELS[card.rank];
+    const suitSym = E.SUIT_SYMBOLS[card.suit];
+
+    const btn = document.createElement(opts.interactive ? 'button' : 'div');
+    if (opts.interactive) btn.type = 'button';
+    btn.className = [
+      'playing-card',
+      isRed ? 'is-red' : '',
+      opts.size ? `card-${opts.size}` : '',
+      opts.interactive ? 'is-interactive' : '',
+      opts.selected ? 'is-selected' : '',
+      opts.disabled ? 'is-disabled' : '',
+      opts.nobsHighlight ? 'nobs-highlight' : ''
+    ].filter(Boolean).join(' ');
+    btn.dataset.cardId = card.id;
+    btn.setAttribute('aria-label', `${rankStr} of ${E.SUIT_NAMES[card.suit]}`);
+    if (opts.interactive && opts.disabled) btn.disabled = true;
+
+    btn.innerHTML = `
+      <span class="card-corner top">
+        <span class="card-rank">${rankStr}</span>
+        <span class="card-suit-sm">${suitSym}</span>
+      </span>
+      <span class="card-center-pip" aria-hidden="true">${suitSym}</span>
+      <span class="card-corner bottom" aria-hidden="true">
+        <span class="card-rank">${rankStr}</span>
+        <span class="card-suit-sm">${suitSym}</span>
+      </span>
+    `;
+    return btn;
+  }
+
+  function createCardBackElement(size = 'sm') {
+    const div = document.createElement('div');
+    div.className = `playing-card card-back card-${size}`;
+    div.innerHTML = `<div class="card-back-inner">♣</div>`;
+    return div;
+  }
+
+  // =========================================================================
+  // CALL-OUT BANNERS, SKUNK WALK & CONFETTI
+  // =========================================================================
+
+  function showCalloutBanner(banner) {
+    if (!banner || settings.callouts === 'off') return;
+    const layer = $('callout-layer');
+    if (calloutHideTimer) clearTimeout(calloutHideTimer);
+
+    layer.innerHTML = '';
+    const box = document.createElement('div');
+    box.className = `callout-banner style-${banner.style || 'normal'}`;
+    box.innerHTML = `
+      <div class="callout-headline">${escapeHtml(banner.headline)}</div>
+      ${banner.subline ? `<div class="callout-subline">${escapeHtml(banner.subline)}</div>` : ''}
+    `;
+    layer.appendChild(box);
+
+    if (banner.shake) {
+      const screenEl = screens.game;
+      screenEl.classList.remove('screen-shake');
+      void screenEl.offsetWidth;
+      screenEl.classList.add('screen-shake');
+    }
+
+    if (banner.highlightCardId) {
+      highlightNobsCardId = banner.highlightCardId;
+      if (gameState && gameState.phase === 'show') renderShowView();
+      setTimeout(() => { highlightNobsCardId = null; }, 2200);
+    }
+
+    if (banner.confetti) {
+      launchConfetti();
+      sound.playCelebrate();
+    }
+
+    if (banner.skunkWalk) {
+      triggerSkunkStrut();
+    }
+
+    const dur = banner.duration || 1200;
+    calloutHideTimer = setTimeout(() => {
+      box.classList.add('callout-out');
+      setTimeout(() => {
+        if (layer.contains(box)) layer.innerHTML = '';
+      }, 260);
+    }, dur);
+  }
+
+  function triggerSkunkStrut() {
+    const stage = $('skunk-stage');
+    stage.classList.remove('hidden');
+    const walker = stage.querySelector('.skunk-walker');
+    walker.style.animation = 'none';
+    void walker.offsetWidth;
+    walker.style.animation = '';
+    setTimeout(() => stage.classList.add('hidden'), 3600);
+  }
+
+  function launchConfetti() {
+    const canvas = $('confetti-canvas');
+    canvas.classList.remove('hidden');
+    const ctx = canvas.getContext('2d');
+    canvas.width = window.innerWidth;
+    canvas.height = window.innerHeight;
+
+    const colors = ['#f2cf72', '#d4a438', '#ef4444', '#22c55e', '#38bdf8', '#ffffff'];
+    const particles = Array.from({ length: 90 }, () => ({
+      x: Math.random() * canvas.width,
+      y: -20 - Math.random() * 140,
+      vx: (Math.random() - 0.5) * 4.5,
+      vy: 2.4 + Math.random() * 4.2,
+      size: 6 + Math.random() * 6,
+      rot: Math.random() * Math.PI * 2,
+      vrot: (Math.random() - 0.5) * 0.25,
+      color: colors[Math.floor(Math.random() * colors.length)]
+    }));
+
+    const start = performance.now();
+    function frame(now) {
+      const elapsed = now - start;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      for (const p of particles) {
+        p.x += p.vx;
+        p.y += p.vy;
+        p.vy += 0.06;
+        p.rot += p.vrot;
+        ctx.save();
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.rot);
+        ctx.fillStyle = p.color;
+        ctx.fillRect(-p.size / 2, -p.size / 2, p.size, p.size * 0.6);
+        ctx.restore();
+      }
+      if (elapsed < 2600) {
+        requestAnimationFrame(frame);
+      } else {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        canvas.classList.add('hidden');
+      }
+    }
+    requestAnimationFrame(frame);
+  }
+
+  // =========================================================================
+  // GAME EVENTS & MODALS
+  // =========================================================================
+
+  function bindGameEvents() {
+    $('btn-game-home').addEventListener('click', () => {
+      clearTimers();
+      if (gameState && gameState.mode === 'online') {
+        netMgr.cleanup();
+        isOnlineGame = false;
+      } else {
+        persistLocalGame();
+      }
+      renderHome();
+      showScreen('home');
+    });
+
+    $('btn-game-settings').addEventListener('click', () => openModal('modal-settings'));
+    $('btn-game-history').addEventListener('click', () => {
+      const list = $('history-full-list');
+      list.innerHTML = gameState && gameState.history.length > 0
+        ? gameState.history.map(h => `<li><strong>Hand ${h.hand}:</strong> ${escapeHtml(h.text)}</li>`).join('')
+        : '<li>No scoring events yet.</li>';
+      openModal('modal-history');
+    });
+
+    $('btn-discard-confirm').addEventListener('click', () => {
+      const viewerIdx = getActiveViewerIndex();
+      if (viewerIdx === null) return;
+      dispatchAction(viewerIdx, { type: 'discard', cardIds: selectedDiscardIds.slice() });
+    });
+
+    $('btn-declare-go').addEventListener('click', () => {
+      const viewerIdx = getActiveViewerIndex();
+      if (viewerIdx === null) return;
+      dispatchAction(viewerIdx, { type: 'go' });
+    });
+
+    $('btn-reveal-hand').addEventListener('click', () => {
+      if (!gameState) return;
+      E.revealPrivacyGate(gameState);
+      persistLocalGame();
+      renderGame(false);
+    });
+
+    $('btn-show-next').addEventListener('click', () => {
+      dispatchAction(localSeatIndex, { type: 'show_next' });
+    });
+
+    $('btn-muggins-next').addEventListener('click', () => {
+      $('input-claim-value').value = '0';
+      dispatchAction(localSeatIndex, { type: 'show_next' });
+    });
+
+    // Muggins claim controls
+    const claimInput = $('input-claim-value');
+    $('btn-claim-minus').addEventListener('click', () => {
+      claimInput.value = String(Math.max(0, (parseInt(claimInput.value, 10) || 0) - 1));
+    });
+    $('btn-claim-plus').addEventListener('click', () => {
+      claimInput.value = String(Math.min(29, (parseInt(claimInput.value, 10) || 0) + 1));
+    });
+
+    // Quick claim chips for common cribbage scores
+    const quickVals = [0, 2, 4, 6, 8, 10, 12, 16, 20, 24];
+    $('claim-quick-row').innerHTML = quickVals
+      .map(v => `<button type="button" class="btn btn-secondary quick-claim-btn" data-qval="${v}">${v}</button>`)
+      .join('');
+    $('claim-quick-row').querySelectorAll('[data-qval]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        claimInput.value = btn.dataset.qval;
+      });
+    });
+
+    $('btn-submit-claim').addEventListener('click', () => {
+      if (!gameState || gameState.phase !== 'show') return;
+      const entry = gameState.show.queue[gameState.show.currentIndex];
+      if (!entry) return;
+      stopMugginsTimers();
+      const val = parseInt(claimInput.value, 10) || 0;
+      dispatchAction(entry.ownerIndex, { type: 'muggins_claim', points: val });
+    });
+
+    $('btn-muggins-pass').addEventListener('click', () => {
+      stopMugginsTimers();
+      dispatchAction(localSeatIndex, { type: 'muggins_pass' });
+    });
+  }
+
+  function openModal(modalId) {
+    $('modal-backdrop').classList.remove('hidden');
+    document.querySelectorAll('#modal-backdrop > .modal-box').forEach(box => {
+      box.classList.toggle('hidden', box.id !== modalId);
+    });
+  }
+
+  function closeModals() {
+    $('modal-backdrop').classList.add('hidden');
+    document.querySelectorAll('#modal-backdrop > .modal-box').forEach(b => b.classList.add('hidden'));
+  }
+
+  function openGameOverModal() {
+    if (!gameState || !gameState.winner) return;
+    const w = gameState.winner;
+    $('go-badge').textContent = w.doubleSkunk ? 'DOUBLE SKUNK!' : w.skunk ? 'SKUNKED!' : 'PEGGED OUT!';
+    $('go-winner-title').textContent = `${w.name} Wins!`;
+
+    const skunkEl = $('go-skunk-line');
+    if (w.doubleSkunk) {
+      skunkEl.textContent = `Double skunk on ${w.doubleSkunkedTracks.join(', ')} (under ${gameState.doubleSkunkLine})!`;
+      skunkEl.classList.remove('hidden');
+    } else if (w.skunk) {
+      skunkEl.textContent = `Skunked ${w.skunkedTracks.join(', ')} (under ${gameState.skunkLine})!`;
+      skunkEl.classList.remove('hidden');
+    } else {
+      skunkEl.classList.add('hidden');
+    }
+
+    $('go-scores').innerHTML = gameState.tracks
+      .slice()
+      .sort((a, b) => b.score - a.score)
+      .map(t => `<div class="go-score-row">
+        <span><span class="peg-dot" style="background:${t.color};margin-right:6px;"></span>${escapeHtml(t.name)}</span>
+        <span>${t.score} / ${gameState.targetScore}</span>
+      </div>`).join('');
+
+    const big = gameState.stats.biggestHand;
+    $('go-highlights').innerHTML = `
+      <div class="go-score-row"><span>Hands played</span><span>${gameState.stats.handsPlayed}</span></div>
+      <div class="go-score-row"><span>Biggest hand</span><span>${big.points > 0 ? `${big.points} (${escapeHtml(big.playerName)}${big.isCrib ? ' crib' : ''})` : '—'}</span></div>
+      <div class="go-score-row"><span>Winning blow</span><span>${escapeHtml(w.reason)}</span></div>
+      ${gameState.stats.mugginsSteals > 0 ? `<div class="go-score-row"><span>Muggins steals</span><span>${gameState.stats.mugginsSteals}</span></div>` : ''}
+    `;
+
+    const tallyEntries = Object.entries(matchTally).filter(([, v]) => v > 0);
+    $('go-tally').innerHTML = `<strong>Session Match Tally</strong><div class="tally-chips" style="margin-top:6px;">` +
+      tallyEntries.map(([n, c]) => `<span class="tally-chip">${escapeHtml(n)}: ${c}</span>`).join('') +
+      `</div>`;
+
+    const canRematch = gameState.mode !== 'online' || netMgr.getRole() === 'host';
+    $('btn-rematch').classList.toggle('hidden', !canRematch);
+    openModal('modal-gameover');
+  }
+
+  function syncSettingsModalUI() {
+    $('opt-scoring-style').value = settings.scoringStyle;
+    $('opt-target-score').value = String(settings.targetScore);
+    $('opt-double-skunk').checked = settings.doubleSkunk;
+    $('opt-callouts').value = settings.callouts;
+    $('opt-sound').checked = settings.sound;
+  }
+
+  function bindModalEvents() {
+    document.querySelectorAll('[data-close-modal]').forEach(btn => {
+      btn.addEventListener('click', closeModals);
+    });
+    $('modal-backdrop').addEventListener('click', (e) => {
+      if (e.target === $('modal-backdrop') && $('modal-gameover').classList.contains('hidden')) {
+        closeModals();
+      }
+    });
+
+    $('opt-scoring-style').addEventListener('change', (e) => {
+      settings.scoringStyle = e.target.value;
+      saveSettings();
+      if (gameState && gameState.mode !== 'online') {
+        gameState.scoringStyle = settings.scoringStyle;
+        persistLocalGame();
+      }
+    });
+
+    $('opt-target-score').addEventListener('change', (e) => {
+      settings.targetScore = Number(e.target.value) === 61 ? 61 : 121;
+      saveSettings();
+    });
+
+    $('opt-double-skunk').addEventListener('change', (e) => {
+      settings.doubleSkunk = e.target.checked;
+      saveSettings();
+      if (gameState && gameState.mode !== 'online') {
+        gameState.doubleSkunk = settings.doubleSkunk;
+        persistLocalGame();
+        renderGame(true);
+      }
+    });
+
+    $('opt-callouts').addEventListener('change', (e) => {
+      settings.callouts = e.target.value;
+      saveSettings();
+    });
+
+    $('opt-sound').addEventListener('change', (e) => {
+      settings.sound = e.target.checked;
+      saveSettings();
+    });
+
+    $('btn-rematch').addEventListener('click', () => {
+      closeModals();
+      dispatchAction(localSeatIndex, { type: 'rematch' });
+    });
+
+    $('btn-go-home').addEventListener('click', () => {
+      closeModals();
+      clearSavedLocalGame();
+      if (gameState && gameState.mode === 'online') {
+        netMgr.cleanup();
+        isOnlineGame = false;
+      }
+      renderHome();
+      showScreen('home');
+    });
+  }
+
+  // =========================================================================
+  // UTILITIES
+  // =========================================================================
+
+  function capitalize(s) {
+    return s ? s.charAt(0).toUpperCase() + s.slice(1) : '';
+  }
+
+  function escapeHtml(str) {
+    return String(str || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function escapeAttr(str) {
+    return escapeHtml(str).replace(/'/g, '&#39;');
+  }
+
+  // Boot!
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+})();
