@@ -16,6 +16,11 @@
   const SETTINGS_KEY = 'cribbage_settings_v1';
   const SAVED_GAME_KEY = 'cribbage_saved_game_v1';
   const TALLY_KEY = 'cribbage_match_tally_v1';
+  const AERO_CHANNEL_NAME = 'cribbage_aero_host_v1';
+  const AERO_BRIDGE_STORAGE_KEY = 'cribbage_aero_bridge_v1';
+  const TAB_ID = `tab-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  const UNMATCHED_ANSWER_NOTICE =
+    'This is an answer code for a host. Open your hosted game on the device that created it, or use the in-game scanner.';
   const PEG_SWATCHES = ['#d4a438', '#c83e3b', '#2b7a78', '#6b5ce7', '#e07a5f', '#43a047'];
 
   const DEFAULT_SETTINGS = {
@@ -25,6 +30,7 @@
     callouts: 'on', // 'on' | 'reduced' | 'off'
     sound: true,
     aiDifficulty: 'club',
+    myName: '',
     playerNames: ['Jade', 'Marcus', 'Sam', 'Alex'],
     playerColors: ['#d4a438', '#c83e3b', '#2b7a78', '#6b5ce7']
   };
@@ -60,12 +66,40 @@
   let aeroCurrentOfferSeat = null;
   let aeroGeneratingOffer = false;
   let repairTargetSeat = null;
+  let aeroChannel = null;
+  let pendingIncomingAnswer = null;
+  let pendingNoticePrimaryAction = null;
+  let bridgeReqSeq = 0;
+  const pendingBridgeResolvers = new Map();
 
   const sound = Sound.createSoundEngine();
   sound.setEnabled(settings.sound);
   const banter = Banter.createBanterManager();
   let boardCtrl = null;
   let netMgr = null;
+
+  function buildAppBaseUrl() {
+    return `${window.location.origin}${window.location.pathname}`;
+  }
+
+  function buildRoomJoinLink(code) {
+    const clean = Net.extractRoomCode(code);
+    return `${buildAppBaseUrl()}?room=${encodeURIComponent(clean)}`;
+  }
+
+  function buildAeroPairingUrl(code) {
+    const clean = AeroCodec.extractPairingCode(code);
+    return `${buildAppBaseUrl()}#aero=${clean}`;
+  }
+
+  function clearUrlPayload() {
+    try {
+      const cleanUrl = buildAppBaseUrl();
+      if (window.location.search || window.location.hash) {
+        window.history.replaceState(null, '', cleanUrl);
+      }
+    } catch (e) {}
+  }
 
   // Expose minimal debug/test hook for verification scripts (no secrets, local only)
   window.__CRIBBAGE_APP__ = {
@@ -74,7 +108,9 @@
     getNet: () => netMgr,
     getLocalSeatIndex: () => localSeatIndex,
     getQR: () => QR,
-    getAeroCodec: () => AeroCodec
+    getAeroCodec: () => AeroCodec,
+    buildRoomJoinLink,
+    buildAeroPairingUrl
   };
 
   // =========================================================================
@@ -175,6 +211,7 @@
   function init() {
     boardCtrl = Board.createBoardController($('board-container'), sound);
     initOnlineManager();
+    initAeroBridge();
     bindHomeEvents();
     bindSetupEvents();
     bindLobbyEvents();
@@ -190,18 +227,29 @@
       }
     });
 
-    // Check URL for shareable online invite link (?room=XXXX)
-    const params = new URLSearchParams(window.location.search);
-    const inviteRoom = params.get('room');
-    if (inviteRoom && /^[A-Za-z0-9]{4}$/.test(inviteRoom.trim())) {
-      openSetup('online');
-      setOnlineTab('join');
-      $('join-code-input').value = inviteRoom.trim().toUpperCase();
-      $('join-name-input').value = settings.playerNames[0] || 'Guest';
+    window.addEventListener('hashchange', () => {
+      if (window.location.hash && window.location.hash.toLowerCase().includes('#aero=')) {
+        handleAeroFragment(window.location.hash);
+      }
+    });
+
+    // 1. Check URL fragment for camera-scanned Aeroplane QR (#aero=<payload>)
+    if (window.location.hash && window.location.hash.toLowerCase().includes('#aero=')) {
+      handleAeroFragment(window.location.hash);
       return;
     }
 
-    // Auto-resume unfinished local game on reopen!
+    // 2. Check URL for shareable online invite link (?room=XXXX)
+    const params = new URLSearchParams(window.location.search);
+    const inviteRoom = params.get('room');
+    const cleanInvite = inviteRoom ? Net.extractRoomCode(inviteRoom) : '';
+    if (cleanInvite && /^[A-Z0-9]{4}$/.test(cleanInvite)) {
+      clearUrlPayload();
+      routeToRoomJoinLink(cleanInvite);
+      return;
+    }
+
+    // 3. Plain visit: auto-resume unfinished local game on reopen, or show Home
     const saved = loadSavedLocalGame();
     if (saved) {
       resumeSavedGame(saved);
@@ -210,6 +258,31 @@
 
     renderHome();
     showScreen('home');
+  }
+
+  function routeToRoomJoinLink(code) {
+    openSetup('online');
+    setOnlineTab('join');
+    $('join-code-input').value = code;
+
+    const savedName = (settings.myName || '').trim();
+    if (savedName) {
+      $('join-name-input').value = savedName;
+      performOnlineJoin();
+    } else {
+      $('join-name-input').value = '';
+      $('join-name-input').placeholder = 'Your name (or tap Join)';
+      const notice = $('setup-online-notice');
+      if (notice) {
+        notice.textContent = `Joining room ${code}. Enter your name below and tap Join Room.`;
+        notice.classList.add('is-progress');
+        notice.classList.remove('hidden');
+      }
+      setTimeout(() => {
+        const inp = $('join-name-input');
+        if (inp) inp.focus();
+      }, 40);
+    }
   }
 
   function registerServiceWorker() {
@@ -274,6 +347,18 @@
           $('history-ticker').textContent = status.message;
         }
       },
+      onHostRoomStatus: (status) => {
+        renderHostRoomHealth(status);
+      },
+      onJoinProgress: (info) => {
+        if (!info || info.isAutoReconnect) return;
+        const notice = $('setup-online-notice');
+        if (notice) {
+          notice.textContent = info.message;
+          notice.classList.add('is-progress');
+          notice.classList.remove('hidden');
+        }
+      },
       onError: (msg) => {
         if (netMgr && netMgr.getTransport() === 'manual') {
           showAeroError(msg);
@@ -282,6 +367,7 @@
         const notice = $('setup-online-notice');
         if (notice) {
           notice.textContent = msg;
+          notice.classList.remove('is-progress');
           notice.classList.remove('hidden');
         }
       }
@@ -367,6 +453,7 @@
     setupContext.partners = mode === 'partners';
 
     $('setup-online-notice').classList.add('hidden');
+    $('setup-online-notice').classList.remove('is-progress');
     $('setup-scoring-style').value = settings.scoringStyle;
     $('setup-target-score').value = String(settings.targetScore);
 
@@ -503,13 +590,22 @@
 
   function bindSetupEvents() {
     $('btn-setup-back').addEventListener('click', () => {
+      netMgr.cancelJoin();
+      $('btn-join-room').disabled = false;
+      $('btn-join-room').textContent = 'Join Room';
+      $('setup-online-notice').classList.add('hidden');
+      $('setup-online-notice').classList.remove('is-progress');
       renderHome();
       showScreen('home');
     });
 
     document.querySelectorAll('[data-online-tab]').forEach(btn => {
       btn.addEventListener('click', () => {
+        netMgr.cancelJoin();
+        $('btn-join-room').disabled = false;
+        $('btn-join-room').textContent = 'Join Room';
         $('setup-online-notice').classList.add('hidden');
+        $('setup-online-notice').classList.remove('is-progress');
         setOnlineTab(btn.dataset.onlineTab);
       });
     });
@@ -558,6 +654,7 @@
       if (isHostingAeroplane) {
         const hostName = ($('host-name-input')?.value || settings.playerNames[0] || 'Host').trim();
         settings.playerNames[0] = hostName;
+        if (hostName && hostName.toLowerCase() !== 'host') settings.myName = hostName;
         saveSettings();
         $('setup-online-notice').classList.add('hidden');
         const res = netMgr.hostAeroplaneRoom({
@@ -585,8 +682,10 @@
       if (isHostingOnline) {
         const hostName = ($('host-name-input')?.value || settings.playerNames[0] || 'Host').trim();
         settings.playerNames[0] = hostName;
+        if (hostName && hostName.toLowerCase() !== 'host') settings.myName = hostName;
         saveSettings();
         $('setup-online-notice').classList.add('hidden');
+        $('setup-online-notice').classList.remove('is-progress');
         $('btn-start-game').disabled = true;
         $('btn-start-game').textContent = 'Creating Room…';
         const res = await netMgr.hostRoom({
@@ -640,41 +739,106 @@
       });
     });
 
-    $('btn-join-room').addEventListener('click', async () => {
-      const code = $('join-code-input').value.trim().toUpperCase();
-      const name = ($('join-name-input').value || settings.playerNames[0] || 'Guest').trim();
-      settings.playerNames[0] = name;
-      saveSettings();
-
-      $('setup-online-notice').classList.add('hidden');
-      $('btn-join-room').disabled = true;
-      $('btn-join-room').textContent = 'Connecting…';
-      const res = await netMgr.joinRoom(code, name);
-      $('btn-join-room').disabled = false;
-      $('btn-join-room').textContent = 'Join Room';
-      if (res.ok) {
-        isOnlineGame = true;
-        localSeatIndex = res.seatIndex;
-        if (!res.lobby.started) {
-          showScreen('lobby');
+    $('join-code-input').addEventListener('input', () => {
+      const raw = $('join-code-input').value;
+      if (/[?&#=]/.test(raw) || raw.length > 4) {
+        const extracted = Net.extractRoomCode(raw);
+        if (extracted.length === 4) {
+          $('join-code-input').value = extracted;
         }
       }
     });
 
+    $('join-code-input').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        performOnlineJoin();
+      }
+    });
+
+    $('join-name-input').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        performOnlineJoin();
+      }
+    });
+
+    $('btn-join-room').addEventListener('click', () => {
+      performOnlineJoin();
+    });
+
     $('btn-aero-open-join').addEventListener('click', () => {
-      const name = ($('aero-join-name-input').value || settings.playerNames[0] || 'Guest').trim();
+      const typed = ($('aero-join-name-input').value || '').trim();
+      const name = typed || settings.myName || settings.playerNames[0] || 'Guest';
+      if (typed && typed.toLowerCase() !== 'guest') {
+        settings.myName = typed;
+        saveSettings();
+      }
       aeroGuestName = name;
       openAeroplaneGuestFlow(name);
     });
+  }
+
+  async function performOnlineJoin() {
+    const rawCode = $('join-code-input').value;
+    const code = Net.extractRoomCode(rawCode);
+    if (code.length === 4) {
+      $('join-code-input').value = code;
+    }
+    const typedName = ($('join-name-input').value || '').trim();
+    const name = typedName || (settings.myName || '').trim() || 'Guest';
+    if (typedName) {
+      settings.myName = typedName;
+      settings.playerNames[0] = typedName;
+      saveSettings();
+    }
+
+    $('setup-online-notice').classList.add('hidden');
+    $('setup-online-notice').classList.remove('is-progress');
+    $('btn-join-room').disabled = true;
+    $('btn-join-room').textContent = 'Connecting…';
+    const res = await netMgr.joinRoom(code, name);
+    if (res && res.cancelled) return;
+    $('btn-join-room').disabled = false;
+    $('btn-join-room').textContent = 'Join Room';
+    if (res.ok) {
+      $('setup-online-notice').classList.add('hidden');
+      $('setup-online-notice').classList.remove('is-progress');
+      isOnlineGame = true;
+      localSeatIndex = res.seatIndex;
+      if (!res.lobby.started) {
+        showScreen('lobby');
+      }
+    }
   }
 
   // =========================================================================
   // ONLINE LOBBY
   // =========================================================================
 
+  function renderHostRoomHealth(status) {
+    const wrap = $('lobby-room-health');
+    const textEl = $('lobby-room-health-text');
+    if (!wrap || !textEl) return;
+    const isOnlineHost = netMgr && netMgr.getRole() === 'host' && netMgr.getTransport() === 'peerjs';
+    if (!isOnlineHost || !status || !status.state) {
+      wrap.classList.add('hidden');
+      wrap.classList.remove('health-live', 'health-reconnecting', 'health-offline');
+      return;
+    }
+    wrap.classList.remove('hidden', 'health-live', 'health-reconnecting', 'health-offline');
+    wrap.classList.add(`health-${status.state}`);
+    textEl.textContent = status.text;
+  }
+
   function renderLobby(lobby) {
     if (!lobby) return;
     $('lobby-room-code').textContent = lobby.roomCode;
+    const shareBtn = $('btn-copy-link');
+    if (shareBtn) {
+      shareBtn.dataset.shareUrl = buildRoomJoinLink(lobby.roomCode);
+    }
+    renderHostRoomHealth(netMgr.getHostRoomStatus());
     const joinedCount = lobby.seats.filter(s => s.connected || s.isAI).length;
     $('lobby-status-text').textContent =
       joinedCount >= lobby.maxPlayers
@@ -726,21 +890,13 @@
 
     $('btn-copy-code').addEventListener('click', () => {
       const code = netMgr.getRoomCode();
-      if (navigator.clipboard && code) {
-        navigator.clipboard.writeText(code).catch(() => {});
-        $('btn-copy-code').textContent = 'Copied!';
-        setTimeout(() => { $('btn-copy-code').textContent = 'Copy Code'; }, 1400);
+      if (code) {
+        copyTextToClipboard(code, $('btn-copy-code'), 'Copy Code', 'Copied!');
       }
     });
 
     $('btn-copy-link').addEventListener('click', () => {
-      const code = netMgr.getRoomCode();
-      const url = `${window.location.origin}${window.location.pathname}?room=${code}`;
-      if (navigator.clipboard && code) {
-        navigator.clipboard.writeText(url).catch(() => {});
-        $('btn-copy-link').textContent = 'Link Copied!';
-        setTimeout(() => { $('btn-copy-link').textContent = 'Copy Invite Link'; }, 1400);
-      }
+      shareJoinLink();
     });
 
     $('btn-lobby-start').addEventListener('click', () => {
@@ -748,6 +904,35 @@
       if (!lobby || netMgr.getRole() !== 'host') return;
       startOnlineHostGame(lobby);
     });
+  }
+
+  async function shareJoinLink() {
+    const code = netMgr.getRoomCode();
+    if (!code) return;
+    const url = buildRoomJoinLink(code);
+    const btn = $('btn-copy-link');
+    if (btn) btn.dataset.shareUrl = url;
+
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({
+          title: 'Cribbage — Join my room',
+          text: `Join my Cribbage game (room ${code})`,
+          url
+        });
+        if (btn) {
+          btn.textContent = 'Shared!';
+          setTimeout(() => { btn.textContent = 'Share join link'; }, 1600);
+        }
+        return;
+      } catch (err) {
+        if (err && err.name === 'AbortError') {
+          return;
+        }
+      }
+    }
+
+    copyTextToClipboard(url, btn, 'Share join link', 'Link Copied!');
   }
 
   // =========================================================================
@@ -812,27 +997,426 @@
     });
   }
 
-  function copyTextToClipboard(text, btnEl, defaultLabel) {
+  function copyTextToClipboard(text, btnEl, defaultLabel, copiedLabel = 'Copied!') {
     if (!text) return;
     const flash = () => {
       if (!btnEl) return;
-      btnEl.textContent = 'Copied!';
+      btnEl.textContent = copiedLabel;
       setTimeout(() => { btnEl.textContent = defaultLabel; }, 1400);
     };
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(flash).catch(() => flash());
-    } else {
+    const fallbackCopy = () => {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.top = '-9999px';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
+      } catch (e) {}
       flash();
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(flash).catch(fallbackCopy);
+    } else {
+      fallbackCopy();
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // AEROPLANE CROSS-TAB HOST BRIDGE & URL FRAGMENT ROUTING (#aero=<payload>)
+  // 100% in-browser same-origin IPC (BroadcastChannel + storage fallback),
+  // zero external network requests.
+  // -------------------------------------------------------------------------
+
+  function getLocalAeroHostSession() {
+    if (!netMgr || netMgr.getRole() !== 'host' || netMgr.getTransport() !== 'manual') return null;
+    const roomId = netMgr.getRoomCode();
+    if (!roomId) return null;
+    const pending = netMgr.getPendingAeroHostInfo ? netMgr.getPendingAeroHostInfo() : null;
+    const lobby = netMgr.getLobby();
+    let seatIdx = pending && pending.seatHint !== null && pending.seatHint !== undefined
+      ? pending.seatHint
+      : aeroCurrentOfferSeat;
+    if ((seatIdx === null || seatIdx === undefined) && repairTargetSeat !== null) {
+      seatIdx = repairTargetSeat;
+    }
+    const slotLabel = seatIdx !== null && seatIdx !== undefined ? `Seat ${seatIdx + 1}` : 'Guest';
+    return {
+      tabId: TAB_ID,
+      roomId,
+      pairId: pending ? pending.pairId : '',
+      seatIndex: seatIdx,
+      slotLabel,
+      repairMode: repairTargetSeat !== null,
+      started: Boolean(lobby && lobby.started)
+    };
+  }
+
+  function postAeroBridgeMessage(payload) {
+    const msg = Object.assign({ fromTabId: TAB_ID, ts: Date.now() }, payload);
+    if (aeroChannel) {
+      try { aeroChannel.postMessage(msg); } catch (e) {}
+      return;
+    }
+    try {
+      localStorage.setItem(AERO_BRIDGE_STORAGE_KEY, JSON.stringify(msg));
+    } catch (e) {}
+  }
+
+  function handleAeroBridgeMessage(msg) {
+    if (!msg || typeof msg !== 'object' || msg.fromTabId === TAB_ID) return;
+
+    if (msg.type === 'aero-ping') {
+      const sess = getLocalAeroHostSession();
+      if (sess && sess.roomId === msg.roomId) {
+        postAeroBridgeMessage({
+          type: 'aero-pong',
+          reqId: msg.reqId,
+          roomId: sess.roomId,
+          pairId: sess.pairId,
+          seatIndex: sess.seatIndex,
+          slotLabel: sess.slotLabel,
+          repairMode: sess.repairMode,
+          started: sess.started,
+          hostTabId: TAB_ID
+        });
+      }
+      return;
+    }
+
+    if (msg.type === 'aero-pong' && msg.reqId && pendingBridgeResolvers.has(msg.reqId)) {
+      const resolve = pendingBridgeResolvers.get(msg.reqId);
+      pendingBridgeResolvers.delete(msg.reqId);
+      resolve(msg);
+      return;
+    }
+
+    if (msg.type === 'aero-answer-incoming') {
+      const sess = getLocalAeroHostSession();
+      if (sess && sess.roomId === msg.roomId) {
+        pendingIncomingAnswer = {
+          answerCode: msg.answerCode,
+          roomId: msg.roomId,
+          pairId: msg.pairId || '',
+          slotLabel: sess.slotLabel,
+          isLocalTab: true,
+          repairMode: sess.repairMode,
+          hostTabId: TAB_ID
+        };
+        if (sess.repairMode) {
+          $('repair-answer-input').value = msg.answerCode;
+        } else {
+          showAeroIncomingAnswerCard(pendingIncomingAnswer);
+        }
+      }
+      return;
+    }
+
+    if (msg.type === 'aero-answer-apply') {
+      const sess = getLocalAeroHostSession();
+      if (!sess || sess.roomId !== msg.roomId) return;
+      (async () => {
+        const res = await netMgr.completeAeroplanePairing(msg.answerCode);
+        if (res.ok) {
+          hideAeroIncomingAnswerCard();
+          $('aero-host-answer-input').value = '';
+          $('aero-host-status').textContent = 'Channel open — finishing handshake…';
+        }
+        postAeroBridgeMessage({
+          type: 'aero-answer-applied',
+          reqId: msg.reqId,
+          roomId: msg.roomId,
+          slotLabel: sess.slotLabel,
+          ok: Boolean(res.ok),
+          error: res.error || ''
+        });
+      })();
+      return;
+    }
+
+    if (msg.type === 'aero-answer-applied') {
+      if (msg.reqId && pendingBridgeResolvers.has(msg.reqId)) {
+        const resolve = pendingBridgeResolvers.get(msg.reqId);
+        pendingBridgeResolvers.delete(msg.reqId);
+        resolve(msg);
+        return;
+      }
+      if (msg.ok && pendingIncomingAnswer && pendingIncomingAnswer.roomId === msg.roomId) {
+        hideAeroIncomingAnswerCard();
+        showAeroNoticeCard({
+          title: 'Guest Connected',
+          text: `${msg.slotLabel || 'Guest'} has joined Table ${msg.roomId}. Switch back to your host tab to play.`,
+          homeLabel: 'Back to Home'
+        });
+      }
+    }
+  }
+
+  function initAeroBridge() {
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        aeroChannel = new BroadcastChannel(AERO_CHANNEL_NAME);
+        aeroChannel.onmessage = (ev) => handleAeroBridgeMessage(ev.data);
+      } catch (e) {
+        aeroChannel = null;
+      }
+    }
+    window.addEventListener('storage', (ev) => {
+      if (ev.key !== AERO_BRIDGE_STORAGE_KEY || !ev.newValue) return;
+      try {
+        handleAeroBridgeMessage(JSON.parse(ev.newValue));
+      } catch (e) {}
+    });
+  }
+
+  function queryMatchingAeroHost(roomId, timeoutMs = 450) {
+    const local = getLocalAeroHostSession();
+    if (local && local.roomId === roomId) {
+      return Promise.resolve(Object.assign({ isLocalTab: true }, local));
+    }
+    return new Promise((resolve) => {
+      const reqId = `ping-${TAB_ID}-${++bridgeReqSeq}`;
+      const timer = setTimeout(() => {
+        pendingBridgeResolvers.delete(reqId);
+        resolve(null);
+      }, timeoutMs);
+      pendingBridgeResolvers.set(reqId, (pong) => {
+        clearTimeout(timer);
+        resolve(Object.assign({ isLocalTab: false }, pong));
+      });
+      postAeroBridgeMessage({ type: 'aero-ping', reqId, roomId });
+    });
+  }
+
+  function sendApplyAnswerToHostTab(roomId, answerCode, timeoutMs = 15000) {
+    return new Promise((resolve) => {
+      const reqId = `apply-${TAB_ID}-${++bridgeReqSeq}`;
+      const timer = setTimeout(() => {
+        pendingBridgeResolvers.delete(reqId);
+        resolve({ ok: false, error: 'Timed out waiting for the host tab to apply the answer. Switch to your host tab or use the in-game scanner.' });
+      }, timeoutMs);
+      pendingBridgeResolvers.set(reqId, (resp) => {
+        clearTimeout(timer);
+        resolve(resp);
+      });
+      postAeroBridgeMessage({ type: 'aero-answer-apply', reqId, roomId, answerCode });
+    });
+  }
+
+  function hideAeroIncomingAnswerCard() {
+    pendingIncomingAnswer = null;
+    const card = $('aero-incoming-answer-card');
+    if (card) card.classList.add('hidden');
+  }
+
+  function showAeroIncomingAnswerCard(info) {
+    pendingIncomingAnswer = info;
+    hideAeroNoticeCard();
+    showAeroError('');
+    const slot = info.slotLabel || 'Guest';
+    $('aero-incoming-answer-title').textContent = `Apply answer from ${slot}?`;
+    $('aero-incoming-answer-detail').textContent = info.isLocalTab
+      ? `Table ${info.roomId} · Tap below to complete pairing with ${slot}.`
+      : `Table ${info.roomId} is open in this browser. Tap below to connect ${slot}.`;
+    const applyBtn = $('btn-aero-apply-incoming');
+    applyBtn.disabled = false;
+    applyBtn.textContent = `Apply answer from ${slot}`;
+    $('aero-incoming-answer-card').classList.remove('hidden');
+
+    if (!info.isLocalTab) {
+      $('aero-screen-title').textContent = 'Aeroplane Host';
+      const badge = $('aero-table-badge');
+      badge.textContent = `Table ${info.roomId}`;
+      badge.classList.remove('hidden');
+      $('aero-screen-intro').classList.add('hidden');
+      $('aero-host-view').classList.add('hidden');
+      $('aero-guest-view').classList.add('hidden');
+      showScreen('aeroplane');
+    }
+  }
+
+  function hideAeroNoticeCard() {
+    pendingNoticePrimaryAction = null;
+    const card = $('aero-notice-card');
+    if (card) card.classList.add('hidden');
+    const primaryBtn = $('btn-aero-notice-primary');
+    if (primaryBtn) primaryBtn.classList.add('hidden');
+  }
+
+  function showAeroNoticeCard({ title, text, primaryLabel, onPrimary, homeLabel = 'Back to Home' }) {
+    stopCameraScanner();
+    hideAeroIncomingAnswerCard();
+    showAeroError('');
+
+    $('aero-screen-title').textContent = title || 'Aeroplane Pairing';
+    $('aero-table-badge').classList.add('hidden');
+    $('aero-screen-intro').classList.add('hidden');
+    $('aero-host-view').classList.add('hidden');
+    $('aero-guest-view').classList.add('hidden');
+
+    $('aero-notice-title').textContent = title || 'Aeroplane Pairing';
+    $('aero-notice-text').textContent = text || '';
+
+    const primaryBtn = $('btn-aero-notice-primary');
+    const homeBtn = $('btn-aero-notice-home');
+    homeBtn.textContent = homeLabel;
+
+    if (primaryLabel && typeof onPrimary === 'function') {
+      pendingNoticePrimaryAction = onPrimary;
+      primaryBtn.textContent = primaryLabel;
+      primaryBtn.classList.remove('hidden');
+      homeBtn.classList.remove('btn-gold', 'full-width');
+      homeBtn.classList.add('btn-secondary');
+    } else {
+      pendingNoticePrimaryAction = null;
+      primaryBtn.classList.add('hidden');
+      homeBtn.classList.remove('btn-secondary');
+      homeBtn.classList.add('btn-gold', 'full-width');
+    }
+
+    $('aero-notice-card').classList.remove('hidden');
+    showScreen('aeroplane');
+  }
+
+  async function applyPendingIncomingAnswer() {
+    const info = pendingIncomingAnswer;
+    if (!info) return;
+    showAeroError('');
+    const btn = $('btn-aero-apply-incoming');
+    const slot = info.slotLabel || 'Guest';
+    btn.disabled = true;
+    btn.textContent = 'Connecting…';
+
+    let res;
+    if (info.isLocalTab) {
+      res = await netMgr.completeAeroplanePairing(info.answerCode);
+      if (res.ok) {
+        hideAeroIncomingAnswerCard();
+        $('aero-host-answer-input').value = '';
+        $('aero-host-status').textContent = 'Channel open — finishing handshake…';
+        if (info.repairMode && gameState && gameState.phase !== 'gameover') {
+          showScreen('game');
+        }
+        postAeroBridgeMessage({
+          type: 'aero-answer-applied',
+          roomId: info.roomId,
+          slotLabel: slot,
+          ok: true
+        });
+        return;
+      }
+    } else {
+      res = await sendApplyAnswerToHostTab(info.roomId, info.answerCode);
+      if (res && res.ok) {
+        hideAeroIncomingAnswerCard();
+        showAeroNoticeCard({
+          title: 'Guest Connected',
+          text: `${slot} has joined Table ${info.roomId}. Switch back to your host tab to play.`,
+          homeLabel: 'Back to Home'
+        });
+        return;
+      }
+    }
+
+    btn.disabled = false;
+    btn.textContent = `Apply answer from ${slot}`;
+    showAeroError((res && res.error) || 'Could not apply guest answer code.');
+  }
+
+  async function handleAeroFragment(rawHash) {
+    const raw = String(rawHash || '');
+    if (!raw.toLowerCase().includes('#aero=')) return false;
+
+    const payload = AeroCodec.extractPairingCode(raw);
+    clearUrlPayload();
+
+    let decoded;
+    try {
+      decoded = AeroCodec.decodePairingCode(payload);
+    } catch (err) {
+      showAeroNoticeCard({
+        title: 'Invalid Pairing Link',
+        text: err.message || 'That Aeroplane pairing link is invalid or incomplete.'
+      });
+      return true;
+    }
+
+    if (decoded.type === 'offer') {
+      const startOfferGuest = () => {
+        const guestName = (settings.myName && settings.myName.trim()) || settings.playerNames[1] || 'Guest';
+        openAeroplaneGuestFlow(guestName);
+        $('aero-guest-offer-input').value = payload;
+        handleGuestSubmitOffer();
+      };
+
+      const hasInMemoryGame = Boolean(gameState && gameState.phase !== 'gameover');
+      const savedLocal = !hasInMemoryGame ? loadSavedLocalGame() : null;
+      if (!hasInMemoryGame && !savedLocal) {
+        startOfferGuest();
+      } else {
+        showAeroNoticeCard({
+          title: 'Aeroplane Table Invite',
+          text: `You have a local game in progress. Would you like to join Aeroplane Table ${decoded.roomId} instead?`,
+          primaryLabel: 'Join Aeroplane Table',
+          onPrimary: startOfferGuest,
+          homeLabel: 'Keep Current Game'
+        });
+      }
+      return true;
+    }
+
+    // decoded.type === 'answer'
+    const hostSession = await queryMatchingAeroHost(decoded.roomId);
+    if (!hostSession) {
+      showAeroNoticeCard({
+        title: 'Host Pairing Code',
+        text: UNMATCHED_ANSWER_NOTICE,
+        homeLabel: 'Back to Home'
+      });
+      return true;
+    }
+
+    const answerInfo = {
+      answerCode: payload,
+      roomId: decoded.roomId,
+      pairId: decoded.pairId,
+      slotLabel: hostSession.slotLabel || 'Guest',
+      isLocalTab: Boolean(hostSession.isLocalTab),
+      repairMode: Boolean(hostSession.repairMode),
+      hostTabId: hostSession.hostTabId || hostSession.tabId
+    };
+
+    if (!answerInfo.isLocalTab) {
+      // Also notify the live host tab so it shows the same confirm prompt if the user switches tabs
+      postAeroBridgeMessage({
+        type: 'aero-answer-incoming',
+        roomId: decoded.roomId,
+        pairId: decoded.pairId,
+        answerCode: payload,
+        slotLabel: answerInfo.slotLabel
+      });
+    } else {
+      if (answerInfo.repairMode) closeModals();
+      showScreen('aeroplane');
+    }
+
+    showAeroIncomingAnswerCard(answerInfo);
+    return true;
   }
 
   function openAeroplaneHostLobby() {
     stopCameraScanner();
+    hideAeroIncomingAnswerCard();
+    hideAeroNoticeCard();
     showAeroError('');
     aeroCurrentOfferSeat = null;
     aeroGeneratingOffer = false;
 
     $('aero-screen-title').textContent = 'Aeroplane Host';
+    $('aero-screen-intro').classList.remove('hidden');
     $('aero-host-view').classList.remove('hidden');
     $('aero-guest-view').classList.add('hidden');
     $('aero-host-answer-input').value = '';
@@ -844,11 +1428,14 @@
 
   function openAeroplaneGuestFlow(guestName) {
     stopCameraScanner();
+    hideAeroIncomingAnswerCard();
+    hideAeroNoticeCard();
     showAeroError('');
     aeroGuestName = guestName || 'Guest';
 
     $('aero-screen-title').textContent = 'Join Aeroplane Table';
     $('aero-table-badge').classList.add('hidden');
+    $('aero-screen-intro').classList.remove('hidden');
     $('aero-host-view').classList.add('hidden');
     $('aero-guest-view').classList.remove('hidden');
 
@@ -959,7 +1546,8 @@
     }
 
     try {
-      const info = QR.renderToCanvas($('aero-host-qr-canvas'), res.offerCode, { sizePx: 256 });
+      const qrUrl = buildAeroPairingUrl(res.offerCode);
+      const info = QR.renderToCanvas($('aero-host-qr-canvas'), qrUrl, { sizePx: 280 });
       $('aero-host-offer-text').value = res.offerCode;
       $('aero-host-pair-meta').textContent = `QR v${info.version} (${info.ecLevel}) · ${res.offerCode.length} chars`;
     } catch (err) {
@@ -969,7 +1557,7 @@
   }
 
   async function handleHostConnectGuest() {
-    const answerCode = $('aero-host-answer-input').value.trim();
+    const answerCode = AeroCodec.extractPairingCode($('aero-host-answer-input').value);
     showAeroError('');
     const btn = $('btn-aero-connect-guest');
     btn.disabled = true;
@@ -983,12 +1571,13 @@
       showAeroError(res.error);
       return;
     }
+    hideAeroIncomingAnswerCard();
     $('aero-host-answer-input').value = '';
     $('aero-host-status').textContent = 'Channel open — finishing handshake…';
   }
 
   async function handleGuestSubmitOffer() {
-    const offerCode = $('aero-guest-offer-input').value.trim();
+    const offerCode = AeroCodec.extractPairingCode($('aero-guest-offer-input').value);
     showAeroError('');
     const btn = $('btn-aero-make-answer');
     btn.disabled = true;
@@ -1015,7 +1604,8 @@
     }
 
     try {
-      QR.renderToCanvas($('aero-guest-qr-canvas'), res.answerCode, { sizePx: 256 });
+      const qrUrl = buildAeroPairingUrl(res.answerCode);
+      QR.renderToCanvas($('aero-guest-qr-canvas'), qrUrl, { sizePx: 280 });
     } catch (err) {
       showAeroError('Answer created, but QR rendering failed: ' + err.message);
     }
@@ -1043,7 +1633,8 @@
       return;
     }
     try {
-      QR.renderToCanvas($('repair-qr-canvas'), res.offerCode, { sizePx: 230 });
+      const qrUrl = buildAeroPairingUrl(res.offerCode);
+      QR.renderToCanvas($('repair-qr-canvas'), qrUrl, { sizePx: 260 });
     } catch (e) {}
     $('repair-offer-text').value = res.offerCode;
   }
@@ -1058,9 +1649,47 @@
   function bindAeroplaneEvents() {
     $('btn-aero-leave').addEventListener('click', () => {
       stopCameraScanner();
+      hideAeroIncomingAnswerCard();
+      hideAeroNoticeCard();
       netMgr.cleanup();
       isOnlineGame = false;
       aeroCurrentOfferSeat = null;
+      renderHome();
+      showScreen('home');
+    });
+
+    $('btn-aero-apply-incoming').addEventListener('click', () => {
+      applyPendingIncomingAnswer();
+    });
+
+    $('btn-aero-dismiss-incoming').addEventListener('click', () => {
+      const wasRemoteTab = pendingIncomingAnswer && !pendingIncomingAnswer.isLocalTab;
+      hideAeroIncomingAnswerCard();
+      if (wasRemoteTab) {
+        renderHome();
+        showScreen('home');
+      }
+    });
+
+    $('btn-aero-notice-primary').addEventListener('click', () => {
+      const action = pendingNoticePrimaryAction;
+      hideAeroNoticeCard();
+      if (typeof action === 'function') action();
+    });
+
+    $('btn-aero-notice-home').addEventListener('click', () => {
+      const hadActiveGame = Boolean(gameState && gameState.phase !== 'gameover');
+      const savedLocal = !hadActiveGame ? loadSavedLocalGame() : null;
+      const hadPrimaryChoice = Boolean(pendingNoticePrimaryAction);
+      hideAeroNoticeCard();
+      if (hadPrimaryChoice && hadActiveGame) {
+        showScreen('game');
+        return;
+      }
+      if (hadPrimaryChoice && savedLocal) {
+        resumeSavedGame(savedLocal);
+        return;
+      }
       renderHome();
       showScreen('home');
     });
@@ -1089,7 +1718,7 @@
         videoId: 'aero-scanner-video',
         title: 'Scan Guest Answer QR',
         onCode: (code) => {
-          $('aero-host-answer-input').value = code;
+          $('aero-host-answer-input').value = QR.extractPayload(code);
           handleHostConnectGuest();
         },
         onErr: (msg) => showAeroError(msg)
@@ -1113,7 +1742,7 @@
         videoId: 'aero-scanner-video',
         title: 'Scan Host Offer QR',
         onCode: (code) => {
-          $('aero-guest-offer-input').value = code;
+          $('aero-guest-offer-input').value = QR.extractPayload(code);
           handleGuestSubmitOffer();
         },
         onErr: (msg) => showAeroError(msg)
@@ -1144,14 +1773,14 @@
         videoId: 'repair-scanner-video',
         title: 'Scan Guest Answer QR',
         onCode: (code) => {
-          $('repair-answer-input').value = code;
+          $('repair-answer-input').value = QR.extractPayload(code);
           $('btn-repair-connect').click();
         },
         onErr: (msg) => showRepairError(msg)
       });
     });
     $('btn-repair-connect').addEventListener('click', async () => {
-      const code = $('repair-answer-input').value.trim();
+      const code = AeroCodec.extractPairingCode($('repair-answer-input').value);
       showRepairError('');
       const btn = $('btn-repair-connect');
       btn.disabled = true;

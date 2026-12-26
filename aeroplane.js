@@ -416,13 +416,34 @@
   }
 
   /**
-   * Decode and validate a pairing code string.
+   * Extract a bare CRIB2O-/CRIB2A- pairing code from either a bare code
+   * or a full URL containing `#aero=<payload>`.
+   */
+  function extractPairingCode(rawInput) {
+    let text = String(rawInput || '').replace(/\s+/g, '');
+    if (!text) return '';
+
+    const lower = text.toLowerCase();
+    const marker = '#aero=';
+    const idx = lower.indexOf(marker);
+    if (idx !== -1) {
+      text = text.slice(idx + marker.length);
+      const cutIdx = text.search(/[&#]/);
+      if (cutIdx !== -1) text = text.slice(0, cutIdx);
+      try { text = decodeURIComponent(text); } catch (e) {}
+    }
+
+    return text.replace(/\s+/g, '');
+  }
+
+  /**
+   * Decode and validate a pairing code string (bare CRIB2 code or #aero= URL form).
    * expectedOpts: { expectedType?: 'offer' | 'answer', expectedRoomId?: string, expectedPairId?: string }
    * Returns { type, sdp, roomId, pairId, candidateCount }.
    * Throws an Error with a plain, user-friendly message on any problem.
    */
   function decodePairingCode(rawInput, expectedOpts = {}) {
-    const cleaned = String(rawInput || '').replace(/\s+/g, '');
+    const cleaned = extractPairingCode(rawInput);
     if (!cleaned) {
       throw new Error('Please paste or scan a pairing code first.');
     }
@@ -586,6 +607,7 @@
     fromBase64Url,
     crc32,
     encodePairingCode,
-    decodePairingCode
+    decodePairingCode,
+    extractPairingCode
   };
 });

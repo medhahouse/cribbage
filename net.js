@@ -26,6 +26,41 @@
   const PEER_PREFIX = 'crib2026-room-';
   const CLIENT_TOKEN_KEY = 'cribbage_online_token_v1';
 
+  const HOST_STATUS_TEXT = {
+    live: 'Room live',
+    reconnecting: 'Reconnecting the room...',
+    offline: 'Room offline — check connection'
+  };
+
+  const DEFAULT_RESILIENCE_CONFIG = {
+    // Guest join & mid-game reconnect retry loop: 6 attempts over ~60 seconds
+    joinMaxAttempts: 6,
+    joinAttemptTimeoutMs: 8000,
+    joinRetryDelaysMs: [4000, 8000, 10000, 15000, 20000],
+    // Host broker auto-reconnect & re-registration loop
+    hostReconnectTimeoutMs: 6000,
+    hostMaxRecoveryAttempts: 5,
+    hostRetryDelaysMs: [1500, 3000, 5000, 8000]
+  };
+
+  function extractRoomCode(rawInput) {
+    let text = String(rawInput || '').trim();
+    if (!text) return '';
+    const compact = text.replace(/\s+/g, '');
+    const lower = compact.toLowerCase();
+    const qIdx = lower.indexOf('?room=');
+    const aIdx = qIdx === -1 ? lower.indexOf('&room=') : -1;
+    const idx = qIdx !== -1 ? qIdx : aIdx;
+    if (idx !== -1) {
+      let part = compact.slice(idx + 6);
+      const cut = part.search(/[&#]/);
+      if (cut !== -1) part = part.slice(0, cut);
+      try { part = decodeURIComponent(part); } catch (e) {}
+      return part.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+    }
+    return compact.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+  }
+
   let peerLoadPromise = null;
 
   function getClientToken() {
@@ -282,20 +317,367 @@
   }
 
   // =========================================================================
-  // TRANSPORT 1: PEERJS TRANSPORT (Online by Room Code — unchanged v1 flow)
+  // TRANSPORT 1: PEERJS TRANSPORT (Online by Room Code — resilient v2.1)
   // =========================================================================
 
   function createPeerJSTransport() {
     let peer = null;
+    let retiredPeers = []; // Previous host peers with broker closed while P2P DataConnections stay open
+    let config = cloneConfig(DEFAULT_RESILIENCE_CONFIG);
 
-    function destroy() {
-      if (peer) {
+    // Host resilience state
+    let hostActive = false;
+    let hostCode = '';
+    let hostPeerId = '';
+    let hostOnIncoming = null;
+    let hostOnRuntimeError = null;
+    let hostOnStatus = null;
+    let hostStatus = { state: null, text: '' };
+    let hostRecovering = false;
+    let hostRecoveryGen = 0;
+    let hostRecoveryTimer = null;
+    let hostListenersBound = false;
+
+    function cloneConfig(src) {
+      return {
+        joinMaxAttempts: src.joinMaxAttempts,
+        joinAttemptTimeoutMs: src.joinAttemptTimeoutMs,
+        joinRetryDelaysMs: Array.isArray(src.joinRetryDelaysMs) ? src.joinRetryDelaysMs.slice() : DEFAULT_RESILIENCE_CONFIG.joinRetryDelaysMs.slice(),
+        hostReconnectTimeoutMs: src.hostReconnectTimeoutMs,
+        hostMaxRecoveryAttempts: src.hostMaxRecoveryAttempts,
+        hostRetryDelaysMs: Array.isArray(src.hostRetryDelaysMs) ? src.hostRetryDelaysMs.slice() : DEFAULT_RESILIENCE_CONFIG.hostRetryDelaysMs.slice()
+      };
+    }
+
+    function getConfig() {
+      return cloneConfig(config);
+    }
+
+    function setConfig(overrides) {
+      if (!overrides) {
+        config = cloneConfig(DEFAULT_RESILIENCE_CONFIG);
+      } else {
+        config = cloneConfig(Object.assign({}, config, overrides));
+      }
+      return getConfig();
+    }
+
+    function setHostStatus(state) {
+      const text = state ? (HOST_STATUS_TEXT[state] || '') : '';
+      hostStatus = { state, text };
+      if (hostOnStatus && state) {
+        hostOnStatus({ state, text, roomCode: hostCode });
+      }
+    }
+
+    function removePeerListener(p, evt, fn) {
+      if (!p) return;
+      try {
+        if (typeof p.off === 'function') p.off(evt, fn);
+        else if (typeof p.removeListener === 'function') p.removeListener(evt, fn);
+      } catch (e) {}
+    }
+
+    function retirePeer(p) {
+      if (!p) return;
+      try {
+        // Disconnect signaling socket ONLY; leave active P2P DataConnections intact
+        if (!p.destroyed && !p.disconnected) p.disconnect();
+      } catch (e) {}
+      if (!retiredPeers.includes(p)) {
+        retiredPeers.push(p);
+      }
+    }
+
+    function isPeerSocketUnhealthy(p) {
+      if (!p || p.disconnected || p.destroyed) return true;
+      try {
+        const ws = p.socket && p.socket._socket;
+        if (ws && typeof ws.readyState === 'number' && ws.readyState !== 1) return true;
+      } catch (e) {}
+      return false;
+    }
+
+    function onWindowOnline() {
+      if (!hostActive) return;
+      if (isPeerSocketUnhealthy(peer) || hostStatus.state === 'offline') {
+        startHostRecovery('network-online');
+      }
+    }
+
+    function onVisibilityChange() {
+      if (!hostActive) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        if (isPeerSocketUnhealthy(peer) || hostStatus.state === 'offline') {
+          startHostRecovery('visibility-resume');
+        }
+      }
+    }
+
+    function bindHostWindowListeners() {
+      if (hostListenersBound || typeof window === 'undefined') return;
+      hostListenersBound = true;
+      window.addEventListener('online', onWindowOnline);
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', onVisibilityChange);
+      }
+    }
+
+    function unbindHostWindowListeners() {
+      if (!hostListenersBound || typeof window === 'undefined') return;
+      hostListenersBound = false;
+      window.removeEventListener('online', onWindowOnline);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+    }
+
+    function sleepHostRecovery(ms, isCancelled) {
+      return new Promise((resolve) => {
+        if (isCancelled() || ms <= 0) {
+          resolve(!isCancelled());
+          return;
+        }
+        hostRecoveryTimer = setTimeout(() => {
+          hostRecoveryTimer = null;
+          resolve(!isCancelled());
+        }, ms);
+      });
+    }
+
+    function cancelGuestConnect() {
+      if (!hostActive && peer) {
         try { peer.destroy(); } catch (e) {}
         peer = null;
       }
     }
 
-    async function openHost(code, onIncomingChannel, onRuntimeError) {
+    function destroy() {
+      hostActive = false;
+      hostRecovering = false;
+      hostRecoveryGen++;
+      if (hostRecoveryTimer) {
+        clearTimeout(hostRecoveryTimer);
+        hostRecoveryTimer = null;
+      }
+      unbindHostWindowListeners();
+      hostCode = '';
+      hostPeerId = '';
+      hostOnIncoming = null;
+      hostOnRuntimeError = null;
+      hostOnStatus = null;
+      hostStatus = { state: null, text: '' };
+
+      if (peer) {
+        try { peer.destroy(); } catch (e) {}
+        peer = null;
+      }
+      for (const rp of retiredPeers) {
+        try { rp.destroy(); } catch (e) {}
+      }
+      retiredPeers = [];
+    }
+
+    function attachHostLifecycleEvents(p) {
+      p.on('disconnected', () => {
+        if (!hostActive || p !== peer) return;
+        startHostRecovery('peer-disconnected');
+      });
+
+      p.on('close', () => {
+        if (!hostActive || p !== peer) return;
+        startHostRecovery('peer-closed');
+      });
+
+      p.on('error', (err) => {
+        if (!hostActive || p !== peer) return;
+        if (hostRecovering) return;
+        const errType = err && err.type;
+        if (
+          errType === 'disconnected' ||
+          errType === 'network' ||
+          errType === 'server-error' ||
+          errType === 'socket-error' ||
+          errType === 'socket-closed' ||
+          errType === 'unavailable-id' ||
+          p.disconnected ||
+          p.destroyed
+        ) {
+          startHostRecovery(`peer-error:${errType || 'unknown'}`);
+        } else if (hostOnRuntimeError) {
+          hostOnRuntimeError(`Network notice: ${errType || err.message}`);
+        }
+      });
+    }
+
+    function attemptPeerReconnect(p, timeoutMs, isCancelled) {
+      return new Promise((resolve) => {
+        if (!p || p.destroyed || isCancelled()) {
+          resolve({ ok: false });
+          return;
+        }
+        if (!p.disconnected) {
+          resolve({ ok: true });
+          return;
+        }
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          resolve({ ok: false });
+          return;
+        }
+
+        let settled = false;
+        const finish = (ok) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          removePeerListener(p, 'open', onOpen);
+          removePeerListener(p, 'error', onErr);
+          removePeerListener(p, 'close', onClose);
+          resolve({ ok: Boolean(ok) && !isCancelled() });
+        };
+
+        const onOpen = () => finish(true);
+        const onErr = () => finish(false);
+        const onClose = () => finish(false);
+
+        p.on('open', onOpen);
+        p.on('error', onErr);
+        p.on('close', onClose);
+
+        const timer = setTimeout(() => finish(false), timeoutMs);
+
+        try {
+          p.reconnect();
+        } catch (e) {
+          finish(false);
+        }
+      });
+    }
+
+    async function openFreshHostPeer(timeoutMs, isCancelled) {
+      if (isCancelled()) return { ok: false };
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        return { ok: false };
+      }
+
+      let PeerCtor;
+      try {
+        PeerCtor = await ensurePeerJS();
+      } catch (e) {
+        return { ok: false };
+      }
+      if (isCancelled()) return { ok: false };
+
+      // Retire previous host peer WITHOUT destroying its live P2P DataConnections
+      const oldPeer = peer;
+      peer = null;
+      retirePeer(oldPeer);
+
+      return new Promise((resolve) => {
+        let settled = false;
+        let np;
+        try {
+          np = new PeerCtor(hostPeerId, getPeerOptions());
+        } catch (e) {
+          resolve({ ok: false });
+          return;
+        }
+
+        const finish = (ok) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (ok && !isCancelled()) {
+            peer = np;
+            attachHostLifecycleEvents(np);
+            resolve({ ok: true });
+          } else {
+            try { np.destroy(); } catch (e) {}
+            resolve({ ok: false });
+          }
+        };
+
+        const timer = setTimeout(() => finish(false), timeoutMs);
+
+        np.on('connection', (conn) => {
+          if (!hostActive || !hostOnIncoming) return;
+          hostOnIncoming(wrapPeerJSConnection(conn));
+        });
+
+        np.on('open', () => {
+          if (!settled) finish(true);
+        });
+
+        np.on('error', () => {
+          if (!settled) finish(false);
+        });
+
+        np.on('close', () => {
+          if (!settled) finish(false);
+        });
+      });
+    }
+
+    function startHostRecovery() {
+      if (!hostActive || hostRecovering) return;
+      hostRecovering = true;
+      const gen = ++hostRecoveryGen;
+      const isCancelled = () => !hostActive || gen !== hostRecoveryGen;
+
+      setHostStatus('reconnecting');
+
+      (async () => {
+        // Brief settle pause so PeerJS socket teardown finishes cleanly and UI paints status
+        const settleOk = await sleepHostRecovery(Math.min(150, config.hostReconnectTimeoutMs), isCancelled);
+        if (!settleOk) return;
+
+        const maxAttempts = Math.max(1, config.hostMaxRecoveryAttempts || 5);
+        const timeoutMs = Math.max(300, config.hostReconnectTimeoutMs || 6000);
+        const delays = config.hostRetryDelaysMs || DEFAULT_RESILIENCE_CONFIG.hostRetryDelaysMs;
+        let attemptsUsed = 0;
+
+        // Step 1: If peer is disconnected (not destroyed), try peer.reconnect() first
+        if (peer && !peer.destroyed) {
+          if (!peer.disconnected) {
+            hostRecovering = false;
+            setHostStatus('live');
+            return;
+          }
+          attemptsUsed++;
+          const recRes = await attemptPeerReconnect(peer, timeoutMs, isCancelled);
+          if (isCancelled()) return;
+          if (recRes.ok) {
+            hostRecovering = false;
+            setHostStatus('live');
+            return;
+          }
+        }
+
+        // Step 2: Reconnect failed or peer was destroyed -> re-register fresh peer with SAME room code
+        while (attemptsUsed < maxAttempts) {
+          if (attemptsUsed > 0) {
+            const delayMs = delays[Math.min(attemptsUsed - 1, delays.length - 1)] || 1500;
+            const woke = await sleepHostRecovery(delayMs, isCancelled);
+            if (!woke) return;
+          }
+          attemptsUsed++;
+          const freshRes = await openFreshHostPeer(timeoutMs, isCancelled);
+          if (isCancelled()) return;
+          if (freshRes.ok) {
+            hostRecovering = false;
+            setHostStatus('live');
+            return;
+          }
+        }
+
+        if (!isCancelled()) {
+          hostRecovering = false;
+          setHostStatus('offline');
+        }
+      })();
+    }
+
+    async function openHost(code, onIncomingChannel, onRuntimeError, onHostStatus) {
       destroy();
       let PeerCtor;
       try {
@@ -304,11 +686,16 @@
         return { ok: false, error: 'Online play needs an internet connection.' };
       }
 
-      const hostPeerId = `${PEER_PREFIX}${code}`;
+      const targetHostPeerId = `${PEER_PREFIX}${code}`;
+      hostCode = code;
+      hostPeerId = targetHostPeerId;
+      hostOnIncoming = onIncomingChannel;
+      hostOnRuntimeError = onRuntimeError;
+      hostOnStatus = onHostStatus;
 
       return new Promise((resolve) => {
         let settled = false;
-        const p = new PeerCtor(hostPeerId, getPeerOptions());
+        const p = new PeerCtor(targetHostPeerId, getPeerOptions());
         peer = p;
 
         const openTimeout = setTimeout(() => {
@@ -323,11 +710,16 @@
           if (settled) return;
           settled = true;
           clearTimeout(openTimeout);
-          resolve({ ok: true, hostPeerId });
+          hostActive = true;
+          bindHostWindowListeners();
+          attachHostLifecycleEvents(p);
+          setHostStatus('live');
+          resolve({ ok: true, hostPeerId: targetHostPeerId });
         });
 
         p.on('connection', (conn) => {
-          onIncomingChannel(wrapPeerJSConnection(conn));
+          if (!hostActive || !hostOnIncoming) return;
+          hostOnIncoming(wrapPeerJSConnection(conn));
         });
 
         p.on('error', (err) => {
@@ -340,58 +732,86 @@
                 : 'Online play needs an internet connection.';
             destroy();
             resolve({ ok: false, error: msg });
-          } else if (onRuntimeError) {
-            onRuntimeError(`Network notice: ${err.type || err.message}`);
           }
         });
       });
     }
 
-    async function connectGuest(code, onRuntimeError) {
-      destroy();
+    async function connectGuestOnce(code, timeoutMs, onRuntimeError) {
       let PeerCtor;
       try {
         PeerCtor = await ensurePeerJS();
       } catch (e) {
-        return { ok: false, error: 'Online play needs an internet connection.' };
+        return { ok: false, retryable: false, reason: 'offline', error: 'Online play needs an internet connection.' };
       }
 
-      const hostPeerId = `${PEER_PREFIX}${code}`;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        return { ok: false, retryable: false, reason: 'offline', error: 'Online play needs an internet connection.' };
+      }
+
+      cancelGuestConnect();
+
+      const targetPeerId = `${PEER_PREFIX}${code}`;
 
       return new Promise((resolve) => {
         let settled = false;
-        const p = new PeerCtor(undefined, getPeerOptions());
+        let p;
+        try {
+          p = new PeerCtor(undefined, getPeerOptions());
+        } catch (e) {
+          resolve({ ok: false, retryable: true, reason: 'peer-error', error: 'Online play needs an internet connection.' });
+          return;
+        }
         peer = p;
 
-        const timeout = setTimeout(() => {
-          if (!settled) {
-            settled = true;
-            destroy();
-            resolve({
-              ok: false,
-              error: `Could not reach room ${code}. Check the code and your internet connection.`
-            });
+        const finish = (res) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (!res.ok) {
+            if (peer === p) peer = null;
+            try { p.destroy(); } catch (e) {}
           }
-        }, 14000);
+          resolve(res);
+        };
+
+        const timer = setTimeout(() => {
+          finish({
+            ok: false,
+            retryable: true,
+            reason: 'timeout',
+            error: `Could not reach room ${code}.`
+          });
+        }, timeoutMs);
 
         p.on('open', () => {
-          const conn = p.connect(hostPeerId, { reliable: true });
+          if (settled) return;
+          const conn = p.connect(targetPeerId, { reliable: true });
           const ch = wrapPeerJSConnection(conn);
 
           conn.on('open', () => {
+            finish({ ok: true, channel: ch });
+          });
+
+          conn.on('close', () => {
             if (!settled) {
-              settled = true;
-              clearTimeout(timeout);
-              resolve({ ok: true, channel: ch });
+              finish({
+                ok: false,
+                retryable: true,
+                reason: 'conn-closed',
+                error: `Could not connect to room ${code}.`
+              });
             }
           });
 
-          conn.on('error', () => {
+          conn.on('error', (err) => {
             if (!settled) {
-              settled = true;
-              clearTimeout(timeout);
-              destroy();
-              resolve({ ok: false, error: `Could not connect to room ${code}.` });
+              finish({
+                ok: false,
+                retryable: true,
+                reason: (err && err.type) || 'conn-error',
+                error: `Could not connect to room ${code}.`
+              });
             } else if (onRuntimeError) {
               onRuntimeError('Connection interrupted.');
             }
@@ -399,15 +819,30 @@
         });
 
         p.on('error', (err) => {
+          const errType = err && err.type;
           if (!settled) {
-            settled = true;
-            clearTimeout(timeout);
-            destroy();
-            const msg =
-              err && err.type === 'peer-unavailable'
-                ? `Room ${code} was not found.`
-                : 'Online play needs an internet connection.';
-            resolve({ ok: false, error: msg });
+            if (errType === 'peer-unavailable') {
+              finish({
+                ok: false,
+                retryable: true,
+                reason: 'peer-unavailable',
+                error: `Room ${code} was not found.`
+              });
+            } else if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+              finish({
+                ok: false,
+                retryable: false,
+                reason: 'offline',
+                error: 'Online play needs an internet connection.'
+              });
+            } else {
+              finish({
+                ok: false,
+                retryable: true,
+                reason: errType || 'peer-error',
+                error: 'Online play needs an internet connection.'
+              });
+            }
           } else if (onRuntimeError) {
             onRuntimeError('Online connection dropped.');
           }
@@ -415,10 +850,21 @@
       });
     }
 
+    async function connectGuest(code, onRuntimeError) {
+      return connectGuestOnce(code, config.joinAttemptTimeoutMs || 8000, onRuntimeError);
+    }
+
     return {
       name: 'peerjs',
       openHost,
       connectGuest,
+      connectGuestOnce,
+      cancelGuestConnect,
+      getPeer: () => peer,
+      getHostStatus: () => ({ state: hostStatus.state, text: hostStatus.text }),
+      getConfig,
+      setConfig,
+      triggerHostRecovery: () => startHostRecovery('manual'),
       destroy
     };
   }
@@ -682,7 +1128,7 @@
   // =========================================================================
 
   function createOnlineManager(callbacks) {
-    // callbacks: { onLobbyUpdate, onStateUpdate, onActionReceived, onStatusChange, onError, onGuestPaired }
+    // callbacks: { onLobbyUpdate, onStateUpdate, onActionReceived, onStatusChange, onError, onGuestPaired, onHostRoomStatus, onJoinProgress }
     const peerTransport = createPeerJSTransport();
     const manualTransport = createManualWebRTCTransport();
 
@@ -699,6 +1145,11 @@
 
     // Client state
     let hostChannel = null;
+    let joinAttemptGen = 0;
+    let joinRetrySleepTimer = null;
+    let lastJoinCode = '';
+    let lastJoinName = '';
+    let clientAutoReconnecting = false;
 
     function emitStatus(msg, connected = true) {
       if (callbacks.onStatusChange) {
@@ -710,10 +1161,28 @@
       if (callbacks.onError) callbacks.onError(msg);
     }
 
+    function emitHostRoomStatus(status) {
+      if (callbacks.onHostRoomStatus) {
+        callbacks.onHostRoomStatus(status);
+      }
+    }
+
+    function cancelJoin() {
+      joinAttemptGen++;
+      if (joinRetrySleepTimer) {
+        clearTimeout(joinRetrySleepTimer);
+        joinRetrySleepTimer = null;
+      }
+      clientAutoReconnecting = false;
+      peerTransport.cancelGuestConnect();
+    }
+
     function cleanup() {
+      cancelJoin();
       if (hostChannel) {
-        try { hostChannel.close(); } catch (e) {}
+        const ch = hostChannel;
         hostChannel = null;
+        try { ch.close(); } catch (e) {}
       }
       for (const ch of hostChannels.values()) {
         try { ch.close(); } catch (e) {}
@@ -724,8 +1193,11 @@
       activeTransport = null;
       role = null;
       roomCode = '';
+      lastJoinCode = '';
+      lastJoinName = '';
       lobby = null;
       latestHostGameState = null;
+      emitHostRoomStatus({ state: null, text: '' });
     }
 
     function cloneLobby() {
@@ -968,6 +1440,7 @@
         if (!msg || typeof msg !== 'object') return;
         if (msg.type === 'welcome') {
           welcomed = true;
+          clientAutoReconnecting = false;
           role = 'client';
           activeTransport = transportName;
           roomCode = msg.roomCode;
@@ -990,9 +1463,11 @@
           }
         } else if (msg.type === 'error') {
           if (!welcomed && onJoinError) {
-            cleanup();
-            emitError(msg.message);
-            onJoinError(msg.message);
+            if (transportName === 'manual') {
+              cleanup();
+              emitError(msg.message);
+            }
+            onJoinError(msg.message, false);
           } else {
             emitError(msg.message);
           }
@@ -1000,18 +1475,40 @@
       });
 
       ch.onClose(() => {
-        if (welcomed) {
-          const dropMsg =
-            transportName === 'manual'
-              ? 'Disconnected from host. Tap Home → Aeroplane → Join to re-pair with a fresh code.'
-              : 'Disconnected from host. Rejoin with the room code to resume.';
-          emitStatus(dropMsg, false);
+        if (hostChannel !== ch) return;
+        hostChannel = null;
+
+        if (!welcomed) {
+          if (onJoinError) {
+            onJoinError('Connection closed before joining.', true);
+          }
+          return;
         }
+
+        if (transportName === 'peerjs' && role === 'client' && roomCode) {
+          if (clientAutoReconnecting) return;
+          clientAutoReconnecting = true;
+          const targetCode = roomCode;
+          const targetName = lastJoinName || playerName || 'Guest';
+          runGuestJoinWithRetry(targetCode, targetName, { isAutoReconnect: true }).finally(() => {
+            clientAutoReconnecting = false;
+          });
+          return;
+        }
+
+        const dropMsg =
+          transportName === 'manual'
+            ? 'Disconnected from host. Tap Home → Aeroplane → Join to re-pair with a fresh code.'
+            : 'Disconnected from host. Rejoin with the room code to resume.';
+        emitStatus(dropMsg, false);
       });
 
       ch.onError(() => {
+        if (hostChannel !== ch) return;
         if (welcomed) {
           emitStatus('Connection interrupted.', false);
+        } else if (onJoinError) {
+          onJoinError('Connection interrupted.', true);
         }
       });
 
@@ -1023,15 +1520,165 @@
     }
 
     // -----------------------------------------------------------------------
-    // PEERJS PUBLIC API (v1 Online by Code — unchanged)
+    // PEERJS PUBLIC API (Online by Code — resilient host + guest retry loop)
     // -----------------------------------------------------------------------
+    function finalNotFoundMessage(code) {
+      return `Room ${code} was not found. Check the code, or ask the host to reopen the game and share a fresh join link.`;
+    }
+
+    async function attemptSingleGuestJoin(code, playerName, attemptTimeoutMs, isCancelled) {
+      const connRes = await peerTransport.connectGuestOnce(code, attemptTimeoutMs, (msg) => emitStatus(msg, false));
+      if (!connRes.ok) {
+        return connRes;
+      }
+      if (isCancelled()) {
+        try { connRes.channel.close(); } catch (e) {}
+        peerTransport.cancelGuestConnect();
+        return { ok: false, retryable: false, cancelled: true, error: '' };
+      }
+
+      return new Promise((resolve) => {
+        let settled = false;
+        const finish = (res) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (!res.ok) {
+            if (hostChannel === connRes.channel) hostChannel = null;
+            try { connRes.channel.close(); } catch (e) {}
+            peerTransport.cancelGuestConnect();
+          }
+          resolve(res);
+        };
+
+        const timer = setTimeout(() => {
+          finish({
+            ok: false,
+            retryable: true,
+            reason: 'welcome-timeout',
+            error: finalNotFoundMessage(code)
+          });
+        }, attemptTimeoutMs);
+
+        attachClientChannel(
+          connRes.channel,
+          playerName,
+          'peerjs',
+          (welcomeRes) => finish(welcomeRes),
+          (errMsg, retryable) => finish({
+            ok: false,
+            retryable: Boolean(retryable),
+            reason: retryable ? 'conn-error' : 'rejected',
+            error: errMsg
+          })
+        );
+      });
+    }
+
+    async function runGuestJoinWithRetry(code, playerName, opts = {}) {
+      const isAutoReconnect = Boolean(opts.isAutoReconnect);
+      const myGen = ++joinAttemptGen;
+      const cfg = peerTransport.getConfig();
+      const maxAttempts = Math.max(1, cfg.joinMaxAttempts || 6);
+      const attemptTimeoutMs = Math.max(300, cfg.joinAttemptTimeoutMs || 8000);
+      const retryDelays = Array.isArray(cfg.joinRetryDelaysMs)
+        ? cfg.joinRetryDelaysMs
+        : DEFAULT_RESILIENCE_CONFIG.joinRetryDelaysMs;
+
+      const isCancelled = () => myGen !== joinAttemptGen;
+      let lastFailure = null;
+
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        const offlineMsg = 'Online play needs an internet connection.';
+        if (!isAutoReconnect) emitError(offlineMsg);
+        else emitStatus(offlineMsg, false);
+        return { ok: false, error: offlineMsg };
+      }
+
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        if (isCancelled()) {
+          return { ok: false, cancelled: true, error: '' };
+        }
+
+        const progressMsg = `Looking for room ${code}... (attempt ${attempt})`;
+        if (callbacks.onJoinProgress) {
+          callbacks.onJoinProgress({
+            code,
+            attempt,
+            maxAttempts,
+            message: progressMsg,
+            isAutoReconnect
+          });
+        }
+        if (isAutoReconnect) {
+          emitStatus(progressMsg, false);
+        }
+
+        const attemptStart = Date.now();
+        const attemptRes = await attemptSingleGuestJoin(code, playerName, attemptTimeoutMs, isCancelled);
+
+        if (isCancelled()) {
+          if (attemptRes.ok) cleanup();
+          return { ok: false, cancelled: true, error: '' };
+        }
+
+        if (attemptRes.ok) {
+          lastJoinCode = code;
+          lastJoinName = playerName;
+          return attemptRes;
+        }
+
+        lastFailure = attemptRes;
+
+        // Non-retryable errors (e.g. offline, room full / game in progress) stop immediately
+        if (!attemptRes.retryable) {
+          if (!isAutoReconnect) emitError(attemptRes.error);
+          else emitStatus(attemptRes.error, false);
+          return { ok: false, error: attemptRes.error };
+        }
+
+        if (attempt < maxAttempts) {
+          const rawDelay = retryDelays[Math.min(attempt - 1, retryDelays.length - 1)] || 2000;
+          const elapsed = Date.now() - attemptStart;
+          const minFloor = Math.min(rawDelay, 1000);
+          const waitMs = Math.max(minFloor, rawDelay - elapsed);
+          const stillActive = await new Promise((resolve) => {
+            if (isCancelled()) {
+              resolve(false);
+              return;
+            }
+            joinRetrySleepTimer = setTimeout(() => {
+              joinRetrySleepTimer = null;
+              resolve(!isCancelled());
+            }, waitMs);
+          });
+          if (!stillActive) {
+            return { ok: false, cancelled: true, error: '' };
+          }
+        }
+      }
+
+      const finalMsg =
+        lastFailure && lastFailure.reason === 'offline'
+          ? 'Online play needs an internet connection.'
+          : finalNotFoundMessage(code);
+
+      if (!isAutoReconnect) {
+        emitError(finalMsg);
+      } else {
+        emitStatus(finalMsg, false);
+      }
+      return { ok: false, error: finalMsg };
+    }
+
     async function hostRoom(config) {
       cleanup();
       const code = (config.roomCode || E.generateRoomCode()).toUpperCase();
       const res = await peerTransport.openHost(
         code,
         (ch) => handleIncomingChannel(ch, null),
-        (msg) => emitStatus(msg, false)
+        (msg) => emitStatus(msg, false),
+        (status) => emitHostRoomStatus(status)
       );
       if (!res.ok) {
         emitError(res.error);
@@ -1039,6 +1686,7 @@
       }
 
       initHostLobby(code, config, 'peerjs', res.hostPeerId);
+      emitHostRoomStatus(peerTransport.getHostStatus());
       emitStatus(`Room ${code} open`, true);
       if (callbacks.onLobbyUpdate) callbacks.onLobbyUpdate(cloneLobby());
       return { ok: true, roomCode: code, lobby: cloneLobby() };
@@ -1046,51 +1694,16 @@
 
     async function joinRoom(codeInput, playerName) {
       cleanup();
-      const code = String(codeInput || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+      const code = extractRoomCode(codeInput);
       if (code.length !== 4) {
         const msg = 'Enter a valid 4-character room code.';
         emitError(msg);
         return { ok: false, error: msg };
       }
 
-      const connRes = await peerTransport.connectGuest(code, (msg) => emitStatus(msg, false));
-      if (!connRes.ok) {
-        emitError(connRes.error);
-        return connRes;
-      }
-
-      return new Promise((resolve) => {
-        let settled = false;
-        const timer = setTimeout(() => {
-          if (!settled) {
-            settled = true;
-            cleanup();
-            const msg = `Could not reach room ${code}. Check the code and your internet connection.`;
-            emitError(msg);
-            resolve({ ok: false, error: msg });
-          }
-        }, 12000);
-
-        attachClientChannel(
-          connRes.channel,
-          playerName,
-          'peerjs',
-          (welcomeRes) => {
-            if (!settled) {
-              settled = true;
-              clearTimeout(timer);
-              resolve(welcomeRes);
-            }
-          },
-          (errMsg) => {
-            if (!settled) {
-              settled = true;
-              clearTimeout(timer);
-              resolve({ ok: false, error: errMsg });
-            }
-          }
-        );
-      });
+      lastJoinCode = code;
+      lastJoinName = playerName || 'Guest';
+      return runGuestJoinWithRetry(code, lastJoinName, { isAutoReconnect: false });
     }
 
     // -----------------------------------------------------------------------
@@ -1179,12 +1792,18 @@
       // PeerJS (Online by Code)
       hostRoom,
       joinRoom,
+      cancelJoin,
+      getHostRoomStatus: () => peerTransport.getHostStatus(),
+      getPeer: () => peerTransport.getPeer(),
+      getResilienceConfig: () => peerTransport.getConfig(),
+      setResilienceConfig: (overrides) => peerTransport.setConfig(overrides),
       // Manual WebRTC (Aeroplane)
       hostAeroplaneRoom,
       createAeroplaneOffer,
       completeAeroplanePairing,
       acceptAeroplaneOffer,
       cancelAeroplanePairing,
+      getPendingAeroHostInfo: () => manualTransport.getPendingHostInfo(),
       // Shared game session controls
       sendAction,
       broadcastLobby,
@@ -1203,6 +1822,9 @@
     createOnlineManager,
     createPeerJSTransport,
     createManualWebRTCTransport,
-    ensurePeerJS
+    ensurePeerJS,
+    extractRoomCode,
+    DEFAULT_RESILIENCE_CONFIG,
+    HOST_STATUS_TEXT
   };
 });

@@ -108,13 +108,55 @@
   }
 
   /**
+   * Extract the pairing or room payload from a scanned/pasted string.
+   * Accepts bare CRIB2 codes, `#aero=<payload>` URLs, and `?room=<CODE>` URLs.
+   */
+  function extractPayload(rawText) {
+    const compact = String(rawText || '').replace(/\s+/g, '');
+    if (!compact) return '';
+    const lower = compact.toLowerCase();
+
+    const aeroIdx = lower.indexOf('#aero=');
+    if (aeroIdx !== -1) {
+      let payload = compact.slice(aeroIdx + '#aero='.length);
+      const cut = payload.search(/[&#]/);
+      if (cut !== -1) payload = payload.slice(0, cut);
+      try { payload = decodeURIComponent(payload); } catch (e) {}
+      return payload.replace(/\s+/g, '');
+    }
+
+    const qRoomIdx = lower.indexOf('?room=');
+    const aRoomIdx = qRoomIdx === -1 ? lower.indexOf('&room=') : -1;
+    const roomIdx = qRoomIdx !== -1 ? qRoomIdx : aRoomIdx;
+    if (roomIdx !== -1) {
+      let code = compact.slice(roomIdx + 6);
+      const cut = code.search(/[&#]/);
+      if (cut !== -1) code = code.slice(0, cut);
+      try { code = decodeURIComponent(code); } catch (e) {}
+      return code.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+    }
+
+    return compact;
+  }
+
+  /**
    * Decode a QR code directly from a <canvas> element (used by camera scanner & round-trip tests).
+   * Returns the raw string encoded in the QR code.
    */
   function decodeCanvas(canvas) {
     if (!canvas || !canvas.width || !canvas.height) return null;
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
     return decodeImageData(imgData);
+  }
+
+  /**
+   * Decode a QR code from a <canvas> element and extract its normalized payload
+   * (accepting both bare CRIB2 codes and URL-wrapped `#aero=` / `?room=` forms).
+   */
+  function decodeCanvasPayload(canvas) {
+    const raw = decodeCanvas(canvas);
+    return raw ? extractPayload(raw) : null;
   }
 
   /**
@@ -202,7 +244,7 @@
               const decoded = decodeCanvas(offscreen);
               if (decoded) {
                 stop();
-                if (onScan) onScan(decoded);
+                if (onScan) onScan(extractPayload(decoded), decoded);
                 return;
               }
             }
@@ -230,6 +272,8 @@
     renderToCanvas,
     decodeImageData,
     decodeCanvas,
+    decodeCanvasPayload,
+    extractPayload,
     startCameraScanner
   };
 });

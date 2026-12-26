@@ -1,7 +1,7 @@
 // Cribbage PWA Service Worker — Offline-First App Shell Cache
 // Caches all local app assets on install so Solo, Pass & Play, and Partners work 100% offline.
 
-const CACHE_NAME = 'cribbage-pwa-v2';
+const CACHE_NAME = 'cribbage-pwa-v4';
 const APP_ASSETS = [
   './',
   './index.html',
