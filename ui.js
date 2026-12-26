@@ -10,6 +10,8 @@
   const Sound = window.CribbageSound;
   const Board = window.CribbageBoard;
   const Net = window.CribbageNet;
+  const QR = window.CribbageQR;
+  const AeroCodec = window.CribbageAeroplaneCodec;
 
   const SETTINGS_KEY = 'cribbage_settings_v1';
   const SAVED_GAME_KEY = 'cribbage_saved_game_v1';
@@ -53,6 +55,11 @@
   let calloutHideTimer = null;
   let highlightNobsCardId = null;
   let isOnlineGame = false;
+  let activeCameraScanner = null;
+  let aeroGuestName = 'Guest';
+  let aeroCurrentOfferSeat = null;
+  let aeroGeneratingOffer = false;
+  let repairTargetSeat = null;
 
   const sound = Sound.createSoundEngine();
   sound.setEnabled(settings.sound);
@@ -65,7 +72,9 @@
     getState: () => gameState,
     getSettings: () => settings,
     getNet: () => netMgr,
-    getLocalSeatIndex: () => localSeatIndex
+    getLocalSeatIndex: () => localSeatIndex,
+    getQR: () => QR,
+    getAeroCodec: () => AeroCodec
   };
 
   // =========================================================================
@@ -146,10 +155,14 @@
     home: $('screen-home'),
     setup: $('screen-setup'),
     lobby: $('screen-lobby'),
+    aeroplane: $('screen-aeroplane'),
     game: $('screen-game')
   };
 
   function showScreen(name) {
+    if (name !== 'aeroplane') {
+      stopCameraScanner();
+    }
     Object.entries(screens).forEach(([k, el]) => {
       el.classList.toggle('hidden', k !== name);
     });
@@ -165,10 +178,17 @@
     bindHomeEvents();
     bindSetupEvents();
     bindLobbyEvents();
+    bindAeroplaneEvents();
     bindGameEvents();
     bindModalEvents();
     syncSettingsModalUI();
     registerServiceWorker();
+
+    window.addEventListener('pagehide', () => {
+      if (netMgr && netMgr.getTransport() === 'manual') {
+        netMgr.cleanup();
+      }
+    });
 
     // Check URL for shareable online invite link (?room=XXXX)
     const params = new URLSearchParams(window.location.search);
@@ -201,7 +221,24 @@
   function initOnlineManager() {
     netMgr = Net.createOnlineManager({
       onLobbyUpdate: (lobby) => {
-        renderLobby(lobby);
+        if (lobby && lobby.transport === 'manual') {
+          renderAeroplaneLobby(lobby);
+        } else {
+          renderLobby(lobby);
+        }
+        // If host is mid-game, refresh opponents bar so Offline / Re-pair buttons appear immediately
+        if (gameState && gameState.mode === 'online' && netMgr.getRole() === 'host' && lobby && lobby.started) {
+          renderGame(false);
+        }
+      },
+      onGuestPaired: ({ seatIndex, lobby }) => {
+        if (repairTargetSeat !== null && seatIndex === repairTargetSeat) {
+          closeRepairModal();
+        }
+        if (lobby && lobby.transport === 'manual' && !lobby.started && netMgr.getRole() === 'host') {
+          aeroCurrentOfferSeat = null;
+          renderAeroplaneLobby(lobby);
+        }
       },
       onStateUpdate: (sanitizedState, seatIdx, banner) => {
         isOnlineGame = true;
@@ -224,12 +261,24 @@
       },
       onStatusChange: (status) => {
         const lobbyStatus = $('lobby-status-text');
-        if (lobbyStatus) lobbyStatus.textContent = status.message;
+        if (lobbyStatus && status.transport !== 'manual') lobbyStatus.textContent = status.message;
+        const aeroStatus = $('aero-host-status');
+        if (aeroStatus && status.transport === 'manual' && netMgr.getRole() === 'host') {
+          aeroStatus.textContent = status.message;
+        }
+        const guestWait = $('aero-guest-wait-status');
+        if (guestWait && status.transport === 'manual' && netMgr.getRole() === 'client') {
+          guestWait.textContent = status.message;
+        }
         if (!status.connected && gameState && gameState.mode === 'online' && netMgr.getRole() === 'client') {
           $('history-ticker').textContent = status.message;
         }
       },
       onError: (msg) => {
+        if (netMgr && netMgr.getTransport() === 'manual') {
+          showAeroError(msg);
+          return;
+        }
         const notice = $('setup-online-notice');
         if (notice) {
           notice.textContent = msg;
@@ -325,14 +374,23 @@
       solo: 'Solo vs Computer',
       pass: 'Pass & Play Setup',
       partners: 'Partners (4 Players)',
-      online: 'Online by Room Code'
+      online: 'Online by Room Code',
+      aeroplane: 'Aeroplane (No Internet)'
     };
     $('setup-title').textContent = titles[mode] || 'Game Setup';
 
     // Show/hide relevant setup blocks
-    $('setup-online-tabs').classList.toggle('hidden', mode !== 'online');
+    const isRemoteChoice = mode === 'online' || mode === 'aeroplane';
+    $('setup-aero-intro').classList.toggle('hidden', mode !== 'aeroplane');
+    $('setup-online-tabs').classList.toggle('hidden', !isRemoteChoice);
+    const hostTabBtn = document.querySelector('[data-online-tab="host"]');
+    const joinTabBtn = document.querySelector('[data-online-tab="join"]');
+    if (hostTabBtn && joinTabBtn) {
+      hostTabBtn.textContent = mode === 'aeroplane' ? 'Create Aeroplane Game' : 'Host a Room';
+      joinTabBtn.textContent = mode === 'aeroplane' ? 'Join Aeroplane Game' : 'Join by Code';
+    }
     $('setup-partners-transport').classList.toggle('hidden', mode !== 'partners');
-    $('setup-player-count').classList.toggle('hidden', mode !== 'pass' && mode !== 'online');
+    $('setup-player-count').classList.toggle('hidden', mode !== 'pass' && mode !== 'online' && mode !== 'aeroplane');
     $('setup-ai-diff').classList.toggle('hidden', mode !== 'solo');
 
     setOnlineTab('host');
@@ -348,11 +406,16 @@
     document.querySelectorAll('[data-online-tab]').forEach(b => {
       b.classList.toggle('active', b.dataset.onlineTab === tab);
     });
-    const isJoin = setupContext.mode === 'online' && tab === 'join';
-    $('setup-join-form').classList.toggle('hidden', !isJoin);
-    $('setup-host-form').classList.toggle('hidden', isJoin);
-    if (isJoin && !$('join-name-input').value) {
+    const isOnlineJoin = setupContext.mode === 'online' && tab === 'join';
+    const isAeroJoin = setupContext.mode === 'aeroplane' && tab === 'join';
+    $('setup-join-form').classList.toggle('hidden', !isOnlineJoin);
+    $('setup-aero-join-form').classList.toggle('hidden', !isAeroJoin);
+    $('setup-host-form').classList.toggle('hidden', isOnlineJoin || isAeroJoin);
+    if (isOnlineJoin && !$('join-name-input').value) {
       $('join-name-input').value = settings.playerNames[0] || 'Player';
+    }
+    if (isAeroJoin && !$('aero-join-name-input').value) {
+      $('aero-join-name-input').value = settings.playerNames[1] || settings.playerNames[0] || 'Guest';
     }
   }
 
@@ -361,16 +424,23 @@
       b.classList.toggle('active', b.dataset.partnersVia === setupContext.partnersVia);
     });
     const isOnlinePartners = setupContext.mode === 'partners' && setupContext.partnersVia === 'online';
-    $('btn-start-game').textContent = (setupContext.mode === 'online' || isOnlinePartners)
-      ? 'Create Online Room'
-      : 'Deal Cards';
+    const isAeroPartners = setupContext.mode === 'partners' && setupContext.partnersVia === 'aeroplane';
+    if (setupContext.mode === 'aeroplane' || isAeroPartners) {
+      $('btn-start-game').textContent = 'Create Aeroplane Game';
+    } else if (setupContext.mode === 'online' || isOnlinePartners) {
+      $('btn-start-game').textContent = 'Create Online Room';
+    } else {
+      $('btn-start-game').textContent = 'Deal Cards';
+    }
   }
 
   function updatePlayerCountUI() {
     document.querySelectorAll('#player-count-seg .seg-btn').forEach(b => {
       b.classList.toggle('active', Number(b.dataset.pcount) === setupContext.playerCount);
     });
-    const showPartnersCheck = (setupContext.mode === 'pass' || setupContext.mode === 'online') && setupContext.playerCount === 4;
+    const showPartnersCheck =
+      (setupContext.mode === 'pass' || setupContext.mode === 'online' || setupContext.mode === 'aeroplane') &&
+      setupContext.playerCount === 4;
     $('setup-partners-check-row').classList.toggle('hidden', !showPartnersCheck);
     $('chk-partners-mode').checked = setupContext.partners;
   }
@@ -383,11 +453,12 @@
 
   function renderSetupPlayers() {
     const container = $('setup-players-list');
-    const isHostingOnline =
+    const isHostingRemote =
       setupContext.mode === 'online' ||
-      (setupContext.mode === 'partners' && setupContext.partnersVia === 'online');
+      setupContext.mode === 'aeroplane' ||
+      (setupContext.mode === 'partners' && (setupContext.partnersVia === 'online' || setupContext.partnersVia === 'aeroplane'));
 
-    if (isHostingOnline) {
+    if (isHostingRemote) {
       container.innerHTML = `
         <label class="field-label" for="host-name-input">Your Name (Host · Seat 1)</label>
         <input id="host-name-input" class="text-input" type="text" maxlength="20" value="${escapeAttr(settings.playerNames[0] || 'Host')}">
@@ -480,6 +551,33 @@
       saveSettings();
       syncSettingsModalUI();
 
+      const isHostingAeroplane =
+        setupContext.mode === 'aeroplane' ||
+        (setupContext.mode === 'partners' && setupContext.partnersVia === 'aeroplane');
+
+      if (isHostingAeroplane) {
+        const hostName = ($('host-name-input')?.value || settings.playerNames[0] || 'Host').trim();
+        settings.playerNames[0] = hostName;
+        saveSettings();
+        $('setup-online-notice').classList.add('hidden');
+        const res = netMgr.hostAeroplaneRoom({
+          hostName,
+          playerCount: setupContext.partners ? 4 : setupContext.playerCount,
+          partners: setupContext.partners,
+          scoringStyle: settings.scoringStyle,
+          targetScore: settings.targetScore,
+          doubleSkunk: settings.doubleSkunk,
+          aiDifficulty: settings.aiDifficulty,
+          colors: settings.playerColors
+        });
+        if (res.ok) {
+          isOnlineGame = true;
+          localSeatIndex = 0;
+          openAeroplaneHostLobby();
+        }
+        return;
+      }
+
       const isHostingOnline =
         setupContext.mode === 'online' ||
         (setupContext.mode === 'partners' && setupContext.partnersVia === 'online');
@@ -562,6 +660,12 @@
         }
       }
     });
+
+    $('btn-aero-open-join').addEventListener('click', () => {
+      const name = ($('aero-join-name-input').value || settings.playerNames[0] || 'Guest').trim();
+      aeroGuestName = name;
+      openAeroplaneGuestFlow(name);
+    });
   }
 
   // =========================================================================
@@ -643,6 +747,421 @@
       const lobby = netMgr.getLobby();
       if (!lobby || netMgr.getRole() !== 'host') return;
       startOnlineHostGame(lobby);
+    });
+  }
+
+  // =========================================================================
+  // AEROPLANE PAIRING LOBBY, QR SCANNER & MID-GAME RE-PAIR
+  // =========================================================================
+
+  function showAeroError(msg) {
+    const el = $('aero-error-banner');
+    if (!el) return;
+    if (!msg) {
+      el.classList.add('hidden');
+      el.textContent = '';
+    } else {
+      el.textContent = msg;
+      el.classList.remove('hidden');
+    }
+  }
+
+  function showRepairError(msg) {
+    const el = $('repair-error-banner');
+    if (!el) return;
+    if (!msg) {
+      el.classList.add('hidden');
+      el.textContent = '';
+    } else {
+      el.textContent = msg;
+      el.classList.remove('hidden');
+    }
+  }
+
+  function stopCameraScanner() {
+    if (activeCameraScanner) {
+      try { activeCameraScanner.stop(); } catch (e) {}
+      activeCameraScanner = null;
+    }
+    const box = $('aero-scanner-box');
+    if (box) box.classList.add('hidden');
+    const rbox = $('repair-scanner-box');
+    if (rbox) rbox.classList.add('hidden');
+  }
+
+  function startScannerInto({ boxId, videoId, title, onCode, onErr }) {
+    stopCameraScanner();
+    const box = $(boxId);
+    const video = $(videoId);
+    if (!box || !video) return;
+    if (boxId === 'aero-scanner-box' && $('aero-scanner-title')) {
+      $('aero-scanner-title').textContent = title || 'Point camera at QR code';
+      $('aero-scanner-hint').textContent = 'Hold steady over the pairing QR code…';
+    }
+    box.classList.remove('hidden');
+    activeCameraScanner = QR.startCameraScanner({
+      videoEl: video,
+      onScan: (decoded) => {
+        stopCameraScanner();
+        if (onCode) onCode(decoded);
+      },
+      onError: (errMsg) => {
+        stopCameraScanner();
+        if (onErr) onErr(errMsg);
+      }
+    });
+  }
+
+  function copyTextToClipboard(text, btnEl, defaultLabel) {
+    if (!text) return;
+    const flash = () => {
+      if (!btnEl) return;
+      btnEl.textContent = 'Copied!';
+      setTimeout(() => { btnEl.textContent = defaultLabel; }, 1400);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(flash).catch(() => flash());
+    } else {
+      flash();
+    }
+  }
+
+  function openAeroplaneHostLobby() {
+    stopCameraScanner();
+    showAeroError('');
+    aeroCurrentOfferSeat = null;
+    aeroGeneratingOffer = false;
+
+    $('aero-screen-title').textContent = 'Aeroplane Host';
+    $('aero-host-view').classList.remove('hidden');
+    $('aero-guest-view').classList.add('hidden');
+    $('aero-host-answer-input').value = '';
+
+    const lobby = netMgr.getLobby();
+    showScreen('aeroplane');
+    renderAeroplaneLobby(lobby);
+  }
+
+  function openAeroplaneGuestFlow(guestName) {
+    stopCameraScanner();
+    showAeroError('');
+    aeroGuestName = guestName || 'Guest';
+
+    $('aero-screen-title').textContent = 'Join Aeroplane Table';
+    $('aero-table-badge').classList.add('hidden');
+    $('aero-host-view').classList.add('hidden');
+    $('aero-guest-view').classList.remove('hidden');
+
+    $('aero-guest-step1').classList.remove('hidden');
+    $('aero-guest-step2').classList.add('hidden');
+    $('aero-guest-connected').classList.add('hidden');
+    $('aero-guest-offer-input').value = '';
+    $('aero-guest-answer-text').value = '';
+    $('aero-guest-wait-status').textContent = 'Waiting for host to scan or paste your answer…';
+
+    showScreen('aeroplane');
+  }
+
+  function renderAeroSeatsHtml(lobby, isHost) {
+    return lobby.seats.map((s) => {
+      const teamText = lobby.partners ? ` · Team ${s.index % 2 === 0 ? 'A' : 'B'}` : '';
+      const badge = s.isAI
+        ? `<span class="seat-badge-online">AI Stand-in</span>`
+        : s.connected
+        ? `<span class="seat-badge-online">Connected</span>`
+        : `<span class="seat-badge-waiting">Open Seat</span>`;
+      const fillBtn = isHost && !s.connected && !s.isAI
+        ? `<button type="button" class="btn btn-secondary btn-sm" data-aero-ai="${s.index}">Add AI</button>`
+        : '';
+      return `<div class="lobby-seat-item">
+        <div style="display:flex;align-items:center;gap:8px;">
+          <span class="peg-dot" style="background:${s.color}"></span>
+          <strong>${escapeHtml(s.name || `Seat ${s.index + 1}`)}</strong>
+          <span style="font-size:0.8rem;opacity:0.75">${s.index === 0 ? 'Host' : ''}${teamText}</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;">
+          ${fillBtn}
+          ${badge}
+        </div>
+      </div>`;
+    }).join('');
+  }
+
+  function renderAeroplaneLobby(lobby) {
+    if (!lobby || lobby.transport !== 'manual') return;
+
+    const badge = $('aero-table-badge');
+    badge.textContent = `Table ${lobby.roomCode}`;
+    badge.classList.remove('hidden');
+
+    const isHost = netMgr.getRole() === 'host';
+    if (!isHost) {
+      $('aero-guest-step1').classList.add('hidden');
+      $('aero-guest-step2').classList.add('hidden');
+      $('aero-guest-connected').classList.remove('hidden');
+      $('aero-guest-seats').innerHTML = renderAeroSeatsHtml(lobby, false);
+      const joinedCount = lobby.seats.filter(s => s.connected || s.isAI).length;
+      $('aero-guest-lobby-status').textContent =
+        joinedCount >= lobby.maxPlayers
+          ? 'All seats ready! Waiting for host to deal…'
+          : `Connected (${joinedCount} / ${lobby.maxPlayers} seated). Waiting for host to pair remaining players…`;
+      return;
+    }
+
+    // Host view
+    const seatsWrap = $('aero-host-seats');
+    seatsWrap.innerHTML = renderAeroSeatsHtml(lobby, true);
+    seatsWrap.querySelectorAll('[data-aero-ai]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        aeroCurrentOfferSeat = null;
+        netMgr.replaceSeatWithAI(Number(btn.dataset.aeroAi));
+      });
+    });
+
+    const readyCount = lobby.seats.filter(s => s.connected || s.isAI).length;
+    $('btn-aero-start').disabled = readyCount < lobby.maxPlayers;
+
+    const nextOpen = lobby.seats.find(s => s.index > 0 && !s.connected && !s.isAI);
+    const pairCard = $('aero-host-pair-card');
+
+    if (nextOpen) {
+      pairCard.classList.remove('hidden');
+      $('aero-host-pair-label').textContent = `Pair Guest (Seat ${nextOpen.index + 1} of ${lobby.maxPlayers})`;
+      $('aero-host-status').textContent =
+        `${readyCount} / ${lobby.maxPlayers} seated — swap codes to add Seat ${nextOpen.index + 1}.`;
+
+      if (aeroCurrentOfferSeat !== nextOpen.index && !aeroGeneratingOffer) {
+        generateHostAeroOffer(nextOpen.index);
+      }
+    } else {
+      pairCard.classList.add('hidden');
+      aeroCurrentOfferSeat = null;
+      $('aero-host-status').textContent = 'All seats connected! Tap Start Game to deal.';
+    }
+  }
+
+  async function generateHostAeroOffer(seatIndex) {
+    aeroGeneratingOffer = true;
+    aeroCurrentOfferSeat = seatIndex;
+    showAeroError('');
+    $('aero-host-pair-meta').textContent = 'Gathering local address…';
+    $('aero-host-offer-text').value = '';
+    $('aero-host-answer-input').value = '';
+
+    const res = await netMgr.createAeroplaneOffer(seatIndex);
+    aeroGeneratingOffer = false;
+
+    if (!res.ok) {
+      aeroCurrentOfferSeat = null;
+      $('aero-host-pair-meta').textContent = 'Could not generate code';
+      showAeroError(res.error);
+      return;
+    }
+
+    try {
+      const info = QR.renderToCanvas($('aero-host-qr-canvas'), res.offerCode, { sizePx: 256 });
+      $('aero-host-offer-text').value = res.offerCode;
+      $('aero-host-pair-meta').textContent = `QR v${info.version} (${info.ecLevel}) · ${res.offerCode.length} chars`;
+    } catch (err) {
+      $('aero-host-offer-text').value = res.offerCode;
+      showAeroError('Pairing code created, but QR rendering failed: ' + err.message);
+    }
+  }
+
+  async function handleHostConnectGuest() {
+    const answerCode = $('aero-host-answer-input').value.trim();
+    showAeroError('');
+    const btn = $('btn-aero-connect-guest');
+    btn.disabled = true;
+    btn.textContent = 'Connecting…';
+
+    const res = await netMgr.completeAeroplanePairing(answerCode);
+    btn.disabled = false;
+    btn.textContent = 'Connect Guest';
+
+    if (!res.ok) {
+      showAeroError(res.error);
+      return;
+    }
+    $('aero-host-answer-input').value = '';
+    $('aero-host-status').textContent = 'Channel open — finishing handshake…';
+  }
+
+  async function handleGuestSubmitOffer() {
+    const offerCode = $('aero-guest-offer-input').value.trim();
+    showAeroError('');
+    const btn = $('btn-aero-make-answer');
+    btn.disabled = true;
+    btn.textContent = 'Creating Answer…';
+
+    const res = await netMgr.acceptAeroplaneOffer(offerCode, aeroGuestName, (welcomeRes) => {
+      if (!welcomeRes.ok) {
+        showAeroError(welcomeRes.error || 'Could not join table.');
+        return;
+      }
+      isOnlineGame = true;
+      localSeatIndex = welcomeRes.seatIndex;
+      if (!welcomeRes.lobby.started) {
+        renderAeroplaneLobby(welcomeRes.lobby);
+      }
+    });
+
+    btn.disabled = false;
+    btn.textContent = 'Create Answer Code';
+
+    if (!res.ok) {
+      showAeroError(res.error);
+      return;
+    }
+
+    try {
+      QR.renderToCanvas($('aero-guest-qr-canvas'), res.answerCode, { sizePx: 256 });
+    } catch (err) {
+      showAeroError('Answer created, but QR rendering failed: ' + err.message);
+    }
+    $('aero-guest-answer-text').value = res.answerCode;
+    $('aero-guest-step1').classList.add('hidden');
+    $('aero-guest-step2').classList.remove('hidden');
+    $('aero-guest-wait-status').textContent = 'Waiting for host to scan or paste your answer…';
+  }
+
+  async function openRepairModal(seatIndex) {
+    if (!gameState || netMgr.getRole() !== 'host' || netMgr.getTransport() !== 'manual') return;
+    repairTargetSeat = seatIndex;
+    stopCameraScanner();
+    showRepairError('');
+    const p = gameState.players[seatIndex];
+    $('repair-modal-title').textContent = `Re-pair ${p ? p.name : `Seat ${seatIndex + 1}`}`;
+    $('repair-offer-text').value = 'Generating fresh code…';
+    $('repair-answer-input').value = '';
+    openModal('modal-repair');
+
+    const res = await netMgr.createAeroplaneOffer(seatIndex);
+    if (!res.ok) {
+      showRepairError(res.error);
+      $('repair-offer-text').value = '';
+      return;
+    }
+    try {
+      QR.renderToCanvas($('repair-qr-canvas'), res.offerCode, { sizePx: 230 });
+    } catch (e) {}
+    $('repair-offer-text').value = res.offerCode;
+  }
+
+  function closeRepairModal() {
+    stopCameraScanner();
+    repairTargetSeat = null;
+    netMgr.cancelAeroplanePairing();
+    closeModals();
+  }
+
+  function bindAeroplaneEvents() {
+    $('btn-aero-leave').addEventListener('click', () => {
+      stopCameraScanner();
+      netMgr.cleanup();
+      isOnlineGame = false;
+      aeroCurrentOfferSeat = null;
+      renderHome();
+      showScreen('home');
+    });
+
+    $('btn-aero-scanner-cancel').addEventListener('click', () => stopCameraScanner());
+    $('btn-repair-scanner-cancel').addEventListener('click', () => stopCameraScanner());
+
+    $('btn-aero-copy-offer').addEventListener('click', () => {
+      copyTextToClipboard($('aero-host-offer-text').value, $('btn-aero-copy-offer'), 'Copy Code');
+    });
+
+    $('btn-aero-regen-offer').addEventListener('click', () => {
+      const lobby = netMgr.getLobby();
+      if (!lobby) return;
+      const nextOpen = lobby.seats.find(s => s.index > 0 && !s.connected && !s.isAI);
+      if (nextOpen) {
+        aeroCurrentOfferSeat = null;
+        generateHostAeroOffer(nextOpen.index);
+      }
+    });
+
+    $('btn-aero-host-scan').addEventListener('click', () => {
+      showAeroError('');
+      startScannerInto({
+        boxId: 'aero-scanner-box',
+        videoId: 'aero-scanner-video',
+        title: 'Scan Guest Answer QR',
+        onCode: (code) => {
+          $('aero-host-answer-input').value = code;
+          handleHostConnectGuest();
+        },
+        onErr: (msg) => showAeroError(msg)
+      });
+    });
+
+    $('btn-aero-connect-guest').addEventListener('click', () => handleHostConnectGuest());
+
+    $('btn-aero-start').addEventListener('click', () => {
+      stopCameraScanner();
+      const lobby = netMgr.getLobby();
+      if (!lobby || netMgr.getRole() !== 'host') return;
+      startOnlineHostGame(lobby);
+    });
+
+    // Guest controls
+    $('btn-aero-guest-scan').addEventListener('click', () => {
+      showAeroError('');
+      startScannerInto({
+        boxId: 'aero-scanner-box',
+        videoId: 'aero-scanner-video',
+        title: 'Scan Host Offer QR',
+        onCode: (code) => {
+          $('aero-guest-offer-input').value = code;
+          handleGuestSubmitOffer();
+        },
+        onErr: (msg) => showAeroError(msg)
+      });
+    });
+
+    $('btn-aero-make-answer').addEventListener('click', () => handleGuestSubmitOffer());
+
+    $('btn-aero-copy-answer').addEventListener('click', () => {
+      copyTextToClipboard($('aero-guest-answer-text').value, $('btn-aero-copy-answer'), 'Copy Answer');
+    });
+
+    $('btn-aero-guest-reset').addEventListener('click', () => {
+      stopCameraScanner();
+      netMgr.cancelAeroplanePairing();
+      openAeroplaneGuestFlow(aeroGuestName);
+    });
+
+    // Mid-game re-pair modal controls
+    $('btn-repair-close').addEventListener('click', () => closeRepairModal());
+    $('btn-repair-copy-offer').addEventListener('click', () => {
+      copyTextToClipboard($('repair-offer-text').value, $('btn-repair-copy-offer'), 'Copy Code');
+    });
+    $('btn-repair-scan').addEventListener('click', () => {
+      showRepairError('');
+      startScannerInto({
+        boxId: 'repair-scanner-box',
+        videoId: 'repair-scanner-video',
+        title: 'Scan Guest Answer QR',
+        onCode: (code) => {
+          $('repair-answer-input').value = code;
+          $('btn-repair-connect').click();
+        },
+        onErr: (msg) => showRepairError(msg)
+      });
+    });
+    $('btn-repair-connect').addEventListener('click', async () => {
+      const code = $('repair-answer-input').value.trim();
+      showRepairError('');
+      const btn = $('btn-repair-connect');
+      btn.disabled = true;
+      btn.textContent = 'Reconnecting…';
+      const res = await netMgr.completeAeroplanePairing(code);
+      btn.disabled = false;
+      btn.textContent = 'Reconnect Player';
+      if (!res.ok) {
+        showRepairError(res.error);
+      }
     });
   }
 
@@ -884,10 +1403,13 @@
     if (!gameState) return;
 
     // 1. Top bar badges & score pills
+    const isAero = gameState.mode === 'online' && netMgr.getTransport() === 'manual';
     const modeLabel = gameState.partners
-      ? 'Partners'
+      ? (isAero ? 'Partners · Aero' : 'Partners')
       : gameState.mode === 'solo'
       ? `Solo · ${capitalize(gameState.aiDifficulty)}`
+      : isAero
+      ? `Aeroplane (${gameState.playerCount}P)`
       : gameState.mode === 'online'
       ? `Online (${gameState.playerCount}P)`
       : `Pass & Play (${gameState.playerCount}P)`;
@@ -895,7 +1417,7 @@
 
     const roomBadge = $('game-room-badge');
     if (gameState.mode === 'online' && netMgr.getRoomCode()) {
-      roomBadge.textContent = `Room ${netMgr.getRoomCode()}`;
+      roomBadge.textContent = isAero ? `Aero ${netMgr.getRoomCode()}` : `Room ${netMgr.getRoomCode()}`;
       roomBadge.classList.remove('hidden');
     } else {
       roomBadge.classList.add('hidden');
@@ -986,6 +1508,10 @@
       const isDealer = p.index === gameState.dealerIndex;
       const cardsLeft = gameState.phase === 'pegging' ? p.pegHand.length : p.hand.length;
       const disconnected = gameState.mode === 'online' && !p.connected && !p.isAI;
+      const isAeroHost = isHostOnline && netMgr.getTransport() === 'manual';
+      const repairBtn = isAeroHost && disconnected
+        ? `<button type="button" class="btn btn-gold btn-ai-takeover" data-repair-seat="${p.index}" title="Re-pair dropped player">Re-pair</button>`
+        : '';
       const replaceBtn = isHostOnline && !p.isAI && (disconnected || gameState.phase !== 'gameover')
         ? `<button type="button" class="btn btn-crimson btn-ai-takeover" data-replace-ai="${p.index}" title="Replace with AI stand-in">${disconnected ? 'Replace w/ AI' : 'AI Stand-in'}</button>`
         : '';
@@ -995,9 +1521,16 @@
         ${isDealer ? '<span class="dealer-chip">DEALER</span>' : ''}
         <span class="opp-cards-mini">${cardsLeft} card${cardsLeft === 1 ? '' : 's'}</span>
         ${disconnected ? '<span style="color:#fca5a5;font-weight:800;font-size:0.74rem;">Offline</span>' : ''}
+        ${repairBtn}
         ${replaceBtn}
       </div>`;
     }).join('');
+
+    bar.querySelectorAll('[data-repair-seat]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        openRepairModal(Number(btn.dataset.repairSeat));
+      });
+    });
 
     bar.querySelectorAll('[data-replace-ai]').forEach(btn => {
       btn.addEventListener('click', () => {

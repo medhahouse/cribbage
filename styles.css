@@ -208,7 +208,7 @@ html, body {
    HOME SCREEN
    ========================================================================== */
 
-.screen-home, .screen-setup, .screen-lobby {
+.screen-home, .screen-setup, .screen-lobby, .screen-aeroplane {
   align-items: center;
   justify-content: center;
   padding: 18px 14px 28px;
@@ -330,6 +330,12 @@ html, body {
   box-shadow: 0 8px 20px rgba(0, 0, 0, 0.35);
 }
 
+.mode-tile-aeroplane {
+  grid-column: 1 / -1;
+  min-height: 92px;
+  background: linear-gradient(155deg, rgba(20, 62, 74, 0.9) 0%, rgba(13, 39, 46, 0.95) 100%);
+}
+
 .mode-icon {
   font-size: 1.35rem;
   color: var(--brass-bright);
@@ -408,6 +414,11 @@ html, body {
   font-family: var(--font-serif);
   color: var(--brass-bright);
   font-size: 1.4rem;
+}
+
+.panel-header .btn {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .setup-section {
@@ -560,6 +571,169 @@ html, body {
   padding: 3px 9px;
   border-radius: 999px;
   background: rgba(250, 244, 230, 0.1);
+  color: var(--cream-soft);
+}
+
+/* ==========================================================================
+   AEROPLANE MODE (Offline Manual WebRTC Pairing Lobby & QR Scanner)
+   ========================================================================== */
+
+.aero-card {
+  max-width: 560px;
+}
+
+.aero-intro-box {
+  padding: 12px 14px;
+  border-radius: 13px;
+  background: rgba(16, 48, 32, 0.72);
+  border: 1px solid rgba(212, 164, 56, 0.4);
+  margin-bottom: 14px;
+}
+
+.aero-tagline {
+  margin: 0 0 6px;
+  font-family: var(--font-serif);
+  font-style: italic;
+  color: var(--brass-bright);
+  font-size: 0.96rem;
+}
+
+.aero-steps-line {
+  margin: 3px 0;
+  font-size: 0.88rem;
+  line-height: 1.38;
+  color: var(--cream);
+}
+
+.aero-pair-card {
+  padding: 14px;
+  border-radius: 15px;
+  background: rgba(12, 7, 4, 0.52);
+  border: 1px solid rgba(212, 164, 56, 0.34);
+  margin-bottom: 14px;
+}
+
+.aero-pair-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.aero-pair-meta {
+  font-size: 0.78rem;
+  color: var(--cream-soft);
+  opacity: 0.85;
+}
+
+.aero-step-block {
+  padding-top: 10px;
+  margin-top: 10px;
+  border-top: 1px solid rgba(250, 244, 230, 0.1);
+}
+
+.aero-step-block:first-of-type {
+  padding-top: 0;
+  margin-top: 0;
+  border-top: none;
+}
+
+.aero-step-badge {
+  display: inline-block;
+  font-size: 0.74rem;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(212, 164, 56, 0.2);
+  color: var(--brass-bright);
+  border: 1px solid rgba(212, 164, 56, 0.4);
+  margin-bottom: 10px;
+}
+
+.qr-frame {
+  width: fit-content;
+  max-width: 100%;
+  margin: 0 auto 12px;
+  padding: 10px;
+  border-radius: 14px;
+  background: #ffffff;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.qr-canvas {
+  display: block;
+  width: min(240px, 68vw);
+  height: auto;
+  aspect-ratio: 1 / 1;
+  image-rendering: pixelated;
+}
+
+.pairing-code-box {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.78rem;
+  line-height: 1.35;
+  word-break: break-all;
+  resize: none;
+  min-height: 62px;
+}
+
+.aero-btn-row {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+
+.aero-btn-row .btn {
+  flex: 1;
+  min-width: 110px;
+}
+
+.aero-scanner-box {
+  padding: 12px;
+  border-radius: 14px;
+  background: rgba(8, 5, 3, 0.88);
+  border: 1.5px solid var(--brass);
+  margin-bottom: 14px;
+}
+
+.aero-scanner-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.aero-video-frame {
+  width: 100%;
+  max-width: 300px;
+  aspect-ratio: 1 / 1;
+  margin: 0 auto;
+  border-radius: 12px;
+  overflow: hidden;
+  background: #000;
+  border: 2px solid rgba(212, 164, 56, 0.55);
+}
+
+.aero-scanner-video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.aero-scanner-hint {
+  margin: 8px 0 0;
+  text-align: center;
+  font-size: 0.84rem;
   color: var(--cream-soft);
 }
 
@@ -1752,6 +1926,18 @@ html, body {
 
   .setting-row select {
     width: 100%;
+  }
+
+  .panel-card {
+    padding: 16px 14px;
+  }
+
+  .panel-header h2 {
+    font-size: 1.15rem;
+  }
+
+  .qr-canvas {
+    width: min(220px, 64vw);
   }
 }
 

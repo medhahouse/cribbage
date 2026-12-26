@@ -64,6 +64,11 @@
             <span class="mode-name">Online by Code</span>
             <span class="mode-desc">2–4 devices · 4-letter room code · No accounts</span>
           </button>
+          <button class="mode-tile mode-tile-aeroplane" data-open-setup="aeroplane">
+            <span class="mode-icon" aria-hidden="true">✈</span>
+            <span class="mode-name">Aeroplane (no internet)</span>
+            <span class="mode-desc">2–4 devices · Personal Hotspot + QR swap · Zero signal needed</span>
+          </button>
         </div>
 
         <div id="home-match-tally" class="match-tally hidden">
@@ -92,7 +97,14 @@
 
         <div id="setup-online-notice" class="alert-banner hidden"></div>
 
-        <!-- Online Host / Join toggle -->
+        <!-- Aeroplane quick instructions (shown in Aeroplane setup) -->
+        <div id="setup-aero-intro" class="aero-intro-box hidden">
+          <p class="aero-tagline">Tray tables up, seatbacks straight, pegs at the ready.</p>
+          <p class="aero-steps-line">1. One phone turns on Personal Hotspot, everyone else joins it.</p>
+          <p class="aero-steps-line">2. Swap the pairing codes to connect.</p>
+        </div>
+
+        <!-- Online / Aeroplane Host / Join toggle -->
         <div id="setup-online-tabs" class="segmented hidden" role="tablist">
           <button type="button" class="seg-btn active" data-online-tab="host">Host a Room</button>
           <button type="button" class="seg-btn" data-online-tab="join">Join by Code</button>
@@ -107,14 +119,22 @@
           <button id="btn-join-room" class="btn btn-gold btn-lg full-width">Join Room</button>
         </div>
 
+        <!-- Aeroplane Join form (Aeroplane Join tab only) -->
+        <div id="setup-aero-join-form" class="setup-section hidden">
+          <label class="field-label" for="aero-join-name-input">Your Name</label>
+          <input id="aero-join-name-input" class="text-input" type="text" maxlength="20" placeholder="Marcus">
+          <button id="btn-aero-open-join" class="btn btn-gold btn-lg full-width" style="margin-top:12px;">Join Aeroplane Game</button>
+        </div>
+
         <!-- Standard / Host setup form -->
         <div id="setup-host-form">
           <!-- Transport choice for Partners mode -->
           <div id="setup-partners-transport" class="setup-section hidden">
             <label class="field-label">How are you playing?</label>
             <div class="segmented">
-              <button type="button" class="seg-btn active" data-partners-via="pass">Pass &amp; Play (1 device)</button>
-              <button type="button" class="seg-btn" data-partners-via="online">Online (Room code)</button>
+              <button type="button" class="seg-btn active" data-partners-via="pass">Pass &amp; Play</button>
+              <button type="button" class="seg-btn" data-partners-via="online">Online</button>
+              <button type="button" class="seg-btn" data-partners-via="aeroplane">Aeroplane</button>
             </div>
           </div>
 
@@ -193,6 +213,112 @@
 
         <div id="lobby-host-controls" class="lobby-controls hidden">
           <button id="btn-lobby-start" class="btn btn-gold btn-lg full-width" disabled>Start Game</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- AEROPLANE PAIRING LOBBY SCREEN (Zero internet · Local WebRTC)    -->
+    <!-- ================================================================ -->
+    <section id="screen-aeroplane" class="screen screen-aeroplane hidden">
+      <div class="panel-card aero-card">
+        <div class="panel-header">
+          <button id="btn-aero-leave" class="btn btn-ghost btn-sm">← Leave</button>
+          <h2 id="aero-screen-title">Aeroplane Table</h2>
+          <span id="aero-table-badge" class="room-badge hidden"></span>
+        </div>
+
+        <div class="aero-intro-box">
+          <p class="aero-tagline">Tray tables up, seatbacks straight, pegs at the ready.</p>
+          <p class="aero-steps-line">1. One phone turns on Personal Hotspot, everyone else joins it.</p>
+          <p class="aero-steps-line">2. Swap the pairing codes to connect.</p>
+        </div>
+
+        <div id="aero-error-banner" class="alert-banner hidden" role="alert"></div>
+
+        <!-- Shared Camera QR Scanner Drawer -->
+        <div id="aero-scanner-box" class="aero-scanner-box hidden">
+          <div class="aero-scanner-header">
+            <strong id="aero-scanner-title">Point camera at QR code</strong>
+            <button id="btn-aero-scanner-cancel" type="button" class="btn btn-ghost btn-sm">Cancel</button>
+          </div>
+          <div class="aero-video-frame">
+            <video id="aero-scanner-video" class="aero-scanner-video" playsinline muted></video>
+          </div>
+          <p id="aero-scanner-hint" class="aero-scanner-hint">Hold steady over the pairing QR code…</p>
+        </div>
+
+        <!-- HOST PAIRING VIEW -->
+        <div id="aero-host-view" class="hidden">
+          <div id="aero-host-seats" class="lobby-seats"></div>
+
+          <div id="aero-host-pair-card" class="aero-pair-card">
+            <div class="aero-pair-header">
+              <strong id="aero-host-pair-label">Pair Guest (Seat 2)</strong>
+              <span id="aero-host-pair-meta" class="aero-pair-meta">Generating code…</span>
+            </div>
+
+            <div class="aero-step-block">
+              <span class="aero-step-badge">Step A · Show to Guest</span>
+              <div class="qr-frame">
+                <canvas id="aero-host-qr-canvas" class="qr-canvas" aria-label="Host pairing QR code"></canvas>
+              </div>
+              <label class="field-label" for="aero-host-offer-text">Pairing Code (Text Fallback)</label>
+              <textarea id="aero-host-offer-text" class="text-input pairing-code-box" rows="3" readonly spellcheck="false"></textarea>
+              <div class="aero-btn-row">
+                <button id="btn-aero-copy-offer" type="button" class="btn btn-secondary btn-sm">Copy Code</button>
+                <button id="btn-aero-regen-offer" type="button" class="btn btn-ghost btn-sm">New Code</button>
+              </div>
+            </div>
+
+            <div class="aero-step-block">
+              <span class="aero-step-badge">Step B · Enter Guest's Answer</span>
+              <div class="aero-btn-row" style="margin-bottom:8px;">
+                <button id="btn-aero-host-scan" type="button" class="btn btn-secondary full-width">Scan Guest QR</button>
+              </div>
+              <label class="field-label" for="aero-host-answer-input">Or Paste Guest Answer Code</label>
+              <textarea id="aero-host-answer-input" class="text-input pairing-code-box" rows="2" placeholder="Paste CRIB2A-… code here" spellcheck="false"></textarea>
+              <button id="btn-aero-connect-guest" type="button" class="btn btn-gold btn-lg full-width" style="margin-top:8px;">Connect Guest</button>
+            </div>
+          </div>
+
+          <p id="aero-host-status" class="lobby-status"></p>
+          <button id="btn-aero-start" type="button" class="btn btn-gold btn-lg full-width" disabled>Start Game</button>
+        </div>
+
+        <!-- GUEST PAIRING VIEW -->
+        <div id="aero-guest-view" class="hidden">
+          <!-- Guest Step 1: Receive Host Offer -->
+          <div id="aero-guest-step1" class="aero-pair-card">
+            <span class="aero-step-badge">Step 1 · Get Host's Code</span>
+            <div class="aero-btn-row" style="margin-bottom:8px;">
+              <button id="btn-aero-guest-scan" type="button" class="btn btn-secondary full-width">Scan Host QR</button>
+            </div>
+            <label class="field-label" for="aero-guest-offer-input">Or Paste Host Offer Code</label>
+            <textarea id="aero-guest-offer-input" class="text-input pairing-code-box" rows="3" placeholder="Paste CRIB2O-… code here" spellcheck="false"></textarea>
+            <button id="btn-aero-make-answer" type="button" class="btn btn-gold btn-lg full-width" style="margin-top:8px;">Create Answer Code</button>
+          </div>
+
+          <!-- Guest Step 2: Show Answer back to Host -->
+          <div id="aero-guest-step2" class="aero-pair-card hidden">
+            <span class="aero-step-badge">Step 2 · Show Answer to Host</span>
+            <div class="qr-frame">
+              <canvas id="aero-guest-qr-canvas" class="qr-canvas" aria-label="Guest answer QR code"></canvas>
+            </div>
+            <label class="field-label" for="aero-guest-answer-text">Your Answer Code (Text Fallback)</label>
+            <textarea id="aero-guest-answer-text" class="text-input pairing-code-box" rows="3" readonly spellcheck="false"></textarea>
+            <div class="aero-btn-row">
+              <button id="btn-aero-copy-answer" type="button" class="btn btn-secondary btn-sm">Copy Answer</button>
+              <button id="btn-aero-guest-reset" type="button" class="btn btn-ghost btn-sm">Start Over</button>
+            </div>
+            <p id="aero-guest-wait-status" class="lobby-status">Waiting for host to scan or paste your answer…</p>
+          </div>
+
+          <!-- Guest Step 3: Connected Lobby -->
+          <div id="aero-guest-connected" class="hidden">
+            <div id="aero-guest-seats" class="lobby-seats"></div>
+            <p id="aero-guest-lobby-status" class="lobby-status">Connected! Waiting for host to deal cards…</p>
+          </div>
         </div>
       </div>
     </section>
@@ -489,9 +615,44 @@
           <button id="btn-go-home" class="btn btn-secondary btn-lg">Home</button>
         </div>
       </div>
+
+      <!-- Mid-Game Aeroplane Re-Pair Modal (Host re-pairing a dropped guest) -->
+      <div id="modal-repair" class="modal-box hidden" role="dialog" aria-modal="true" aria-label="Re-pair Aeroplane Player">
+        <div class="panel-header">
+          <h2 id="repair-modal-title">Re-pair Player</h2>
+          <button id="btn-repair-close" type="button" class="btn btn-ghost btn-sm">Close</button>
+        </div>
+        <p class="setting-hint" style="margin-bottom:10px;">Ask the dropped player to tap Home → Aeroplane → Join and swap this fresh code.</p>
+        <div id="repair-error-banner" class="alert-banner hidden" role="alert"></div>
+        <div id="repair-scanner-box" class="aero-scanner-box hidden">
+          <div class="aero-scanner-header">
+            <strong>Scan guest answer QR</strong>
+            <button id="btn-repair-scanner-cancel" type="button" class="btn btn-ghost btn-sm">Cancel</button>
+          </div>
+          <div class="aero-video-frame">
+            <video id="repair-scanner-video" class="aero-scanner-video" playsinline muted></video>
+          </div>
+        </div>
+        <div class="qr-frame">
+          <canvas id="repair-qr-canvas" class="qr-canvas" aria-label="Re-pair offer QR code"></canvas>
+        </div>
+        <label class="field-label" for="repair-offer-text">Fresh Offer Code</label>
+        <textarea id="repair-offer-text" class="text-input pairing-code-box" rows="2" readonly spellcheck="false"></textarea>
+        <div class="aero-btn-row" style="margin-bottom:12px;">
+          <button id="btn-repair-copy-offer" type="button" class="btn btn-secondary btn-sm">Copy Code</button>
+          <button id="btn-repair-scan" type="button" class="btn btn-secondary btn-sm">Scan Guest QR</button>
+        </div>
+        <label class="field-label" for="repair-answer-input">Paste Guest Answer Code</label>
+        <textarea id="repair-answer-input" class="text-input pairing-code-box" rows="2" placeholder="Paste CRIB2A-… answer here" spellcheck="false"></textarea>
+        <button id="btn-repair-connect" type="button" class="btn btn-gold btn-lg full-width" style="margin-top:8px;">Reconnect Player</button>
+      </div>
     </div>
   </div>
 
+  <script src="./vendor/qrcode.js"></script>
+  <script src="./vendor/jsQR.js"></script>
+  <script src="./qr.js"></script>
+  <script src="./aeroplane.js"></script>
   <script src="./engine.js"></script>
   <script src="./ai.js"></script>
   <script src="./banter.js"></script>
